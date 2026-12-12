@@ -116,6 +116,15 @@ pub const Fs = struct {
         };
     }
 
+    /// The disc's root folder (the folder holding HVDVD_TS), or null for an image: where the disc lives,
+    /// so its drive can be found when the disc is a physical one.
+    pub fn folder(fs: *const Fs) ?[]const u8 {
+        return switch (fs.backend) {
+            .dir => |d| d,
+            .image => null,
+        };
+    }
+
     pub fn isImage(fs: *const Fs) bool {
         return fs.backend == .image;
     }

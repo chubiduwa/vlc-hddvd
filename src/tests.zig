@@ -3,6 +3,9 @@
 
 test {
     _ = @import("aacs.zig");
+    _ = @import("aacs_ec.zig");
+    _ = @import("aacsdrive.zig");
+    _ = @import("embedded_keys.zig");
     _ = @import("hli.zig");
     _ = @import("spu.zig");
     _ = @import("udf.zig");

@@ -66,6 +66,18 @@ vlc_module_begin()
                "Path of a KEYDB.cfg file that maps disc IDs to volume unique keys, so AACS-protected discs "
                "play without ripping. Default: where libaacs looks (~/.config/aacs/KEYDB.cfg, "
                "~/Library/Preferences/aacs/KEYDB.cfg on macOS, %APPDATA%\\aacs\\KEYDB.cfg on Windows).", true)
+    add_string("hddvd-aacs-drive", NULL, "AACS: drive to read the volume ID from",
+               "Path of an HD DVD drive, or of a mount point on it, whose disc's volume ID is used to compute "
+               "the volume unique key of the disc being played when the key database has no entry for it. Only "
+               "needed when the disc is played from an image or a folder that is not on the drive: a disc played "
+               "from its own mount point names its drive. The disc must be the one in the drive, since the volume "
+               "ID identifies it. Debugging aid: the volume ID is a secret, do not publish it.", true)
+    add_string("hddvd-aacs-keys", NULL, "AACS: host key and processing keys",
+               "Files with the AACS keys a drive handshake and the media key need (comma-separated). Default: the "
+               "| HC | and | PK | lines of the key database itself, and HostKeyCertificate.txt with "
+               "ProcessingDeviceKeysSimple.txt in the AACS configuration folder (or next to the key database). A "
+               "host key identifies the player and one processing key covers an MKB generation, so they are not per "
+               "disc. Not shipped with the plugin; see the README for the accepted formats.", true)
     add_string("hddvd-pip", NULL, "Picture-in-picture layout (debugging)",
                "Advanced Content: show the sub video at x,y,width,height[,alpha] (aperture pixels, alpha 0-255) "
                "without waiting for the disc's application to place it.", true)

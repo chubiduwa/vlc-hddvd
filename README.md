@@ -11,8 +11,10 @@ An HD DVD plugin for VLC 3.0.
 - **HD DVD Advanced Content** (HDi, `ADV_OBJ`): the disc's pop-up menus and applications (scripts, animations,
   menu sounds, bookmarks for the session, games), picture-in-picture and commentary audio, every title,
   chapter, audio and subtitle track.
-- **Disc images** (`.iso`) read directly, or a folder holding a disc (a mounted disc, or a copy of one).
-- **Encrypted (AACS) discs**, with a key database (`KEYDB.cfg`) that has the disc's key: see [Encrypted discs](#encrypted-discs).
+- **Discs** read from an image (`.iso`), a folder holding a disc (a copy of one), or a physical disc played
+  from its mount point ([details](#playing-a-physical-disc)).
+- **Encrypted (AACS) discs**, with a key database (`KEYDB.cfg`) that has the disc's key, or — for a physical
+  disc — by reading its volume ID from the drive: see [Encrypted discs](#encrypted-discs).
 - **VLC controls:** arrow keys, Enter and the mouse for buttons; the disc-menu key; Playback > Title and Chapter.
 
 Not supported yet:
@@ -20,10 +22,6 @@ Not supported yet:
 - Advanced Content: network features, Advanced Subtitles, switching to Standard Content, bookmarks kept after
   closing VLC
 - Full list: [spec coverage](#spec-coverage)
-
-Not going to be supported:
-
-- physical drives (unless the disc is unencrypted)
 
 ## Install
 
@@ -93,7 +91,7 @@ A folder (a mounted disc, or a copy of one) needs the `hddvd://` scheme, which a
 ```sh
 vlc "hddvd:///Volumes/DISC"
 vlc "hddvd:///path/to/Bob%27s%20Disc.iso"
-vlc "hddvd:///C:/Discs/Disc.iso"          # Windows
+vlc "hddvd:///C:/Discs/Disc.iso" # Windows
 ```
 
 From the GUI, use Media > Open Network Stream with the `hddvd:///…` address.
@@ -119,7 +117,7 @@ Note: mouse interaction can be enabled/disabled by discs themselves and might no
 Encrypted (AACS) discs need the disc's key in a key database, [`KEYDB.cfg`](https://github.com/chubiduwa/hd-dvd-key-db) (the libaacs format: one line per
 disc, `<disc ID> = <title> | V | <volume unique key>`). The plugin looks for it where libaacs does:
 
-**NOTE**: should work with real discs but only if its disc ID is present in `KEYDB.cfg`, there are ways to find the VUK for your physical disc (not referencing the methods here) and add it to `KEYDB.cfg` yourself.
+**NOTE**: a physical disc need not be in the database at all — see [Playing a physical disc](#playing-a-physical-disc).
 
 | System | Location |
 |---|---|
@@ -128,6 +126,20 @@ disc, `<disc ID> = <title> | V | <volume unique key>`). The plugin looks for it 
 | Linux | `~/.config/aacs/KEYDB.cfg` |
 
 Or set its path with `--hddvd-keydb=/path/to/KEYDB.cfg`. When the key is missing, VLC shows an error naming the disc ID to look for.
+
+#### Playing a physical disc
+
+**NEEDS AN ACTUAL HD DVD DRIVE CONNECTED**
+
+Play a disc from the mounted drive (macOS `/Volumes/DISC`, Windows `E:\`, Linux `/media/…/DISC`) and the plugin
+finds the drive behind it by itself, reads the disc's volume ID and computes the volume unique key, needs nothing
+but opening the drive path:
+
+```sh
+vlc "hddvd:///Volumes/DISC" # macOS
+vlc "hddvd:///media/.../DISC" # Linux
+vlc "hddvd://E:/" # Windows
+```
 
 ### Content trust
 
@@ -204,7 +216,9 @@ Standard Content:
 Decryption (AACS):
 
 - Segment and sequence keys, and audio-only title keys (no known disc uses them).
-- Keys from a drive or device keys: a key database (`KEYDB.cfg`) is required.
+- Device keys (the subset-difference tree): reading a volume ID uses processing keys, which cover the MKB
+  generations HD DVDs were pressed with. Without a drive or a key database entry, an encrypted disc cannot play.
+- Checked against a simulated drive, not real hardware yet (a drive may have revoked the host certificate).
 - Recordable discs (UDF VAT or sparable partitions).
 
 ### Differences from the spec
