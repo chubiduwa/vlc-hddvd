@@ -6,10 +6,10 @@
 
 #if defined(__linux__)
 /*
- * The C++ code linked in (libc++, RtAudio) registers its static destructors with __cxa_atexit for this
- * library (&__dso_handle). A shared library normally runs them at dlclose through __cxa_finalize, called from
- * crtbeginS.o, which Zig does not link: they stayed registered, and exit() called them after VLC had unloaded
- * the plugin (a crash at VLC's exit).
+ * C++ code linked into the plugin (none at present, since the effect audio output uses VLC's own audio output
+ * modules) would register static destructors with __cxa_atexit for this library (&__dso_handle). A shared
+ * library normally runs them at dlclose through __cxa_finalize, called from crtbeginS.o, which Zig does not
+ * link: they stayed registered, and exit() called them after VLC had unloaded the plugin (a crash at VLC's exit).
  */
 extern void *__dso_handle;
 extern void __cxa_finalize(void *dso);

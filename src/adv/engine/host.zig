@@ -73,6 +73,7 @@ pub const Host = struct {
             .mouse = mouse,
             .eng = .init(gpa, pres.aperture_w, pres.aperture_h, opts.tick_base),
         };
+        h.fx.parent = obj;
         errdefer h.eng.deinit();
         if (opts.test_page) {
             h.eng.setScene(try testpage.TestPage.create(gpa, opts.fps), hddvd_now_us());

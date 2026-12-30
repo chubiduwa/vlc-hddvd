@@ -499,6 +499,7 @@ typedef struct
     bool audible;
     float amplitude;
     char device[256];
+    char device_id[256];
 } hddvd_aout_settings_t;
 
 void hddvd_aout_settings(demux_t *demux, hddvd_aout_settings_t *out)
@@ -506,6 +507,7 @@ void hddvd_aout_settings(demux_t *demux, hddvd_aout_settings_t *out)
     out->audible = false;
     out->amplitude = 1.f;
     out->device[0] = '\0';
+    out->device_id[0] = '\0';
     audio_output_t *aout = demux->p_input != NULL ? input_GetAout(demux->p_input) : NULL;
     if (aout == NULL)
         return;
@@ -521,6 +523,7 @@ void hddvd_aout_settings(demux_t *demux, hddvd_aout_settings_t *out)
     char *id = aout_DeviceGet(aout);
     if (id != NULL)
     {
+        snprintf(out->device_id, sizeof (out->device_id), "%s", id);
         char **ids, **names;
         int n = aout_DevicesList(aout, &ids, &names);
         for (int i = 0; i < n; i++)

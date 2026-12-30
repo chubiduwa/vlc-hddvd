@@ -1,7 +1,7 @@
 //! Effect sounds while VLC is paused. The Sound Decoder plays effect audio whenever the applications ask, whatever
 //! the Title Timeline does (HD DVD Vol. 1 §4.3.12.1.1, §4.3.13.4.1), but a paused VLC pauses its audio output,
-//! which plays our mixer's stream (adec.zig). So a sound started while paused plays through an output of its own
-//! (RtAudio, fx_glue.cpp), on the device VLC uses, at VLC's volume and mute.
+//! which plays our mixer's stream (adec.zig). So a sound started while paused plays through a second, independent
+//! VLC audio output of its own (fx_glue.c), on the device VLC uses, at VLC's volume and mute.
 //!
 //! The engine thread owns it (engine/host.zig). The stream is opened for a sound and closed once idle.
 
@@ -11,25 +11,19 @@ const mix = @import("mix.zig");
 const gpa = std.heap.c_allocator;
 
 const Fx = opaque {};
-const Device = extern struct {
-    id: c_uint,
-    channels: c_uint,
-    is_default: c_int,
-    name: [256]u8,
-};
-extern fn hddvd_fx_new() ?*Fx;
+extern fn hddvd_fx_new(parent: ?*anyopaque) ?*Fx;
 extern fn hddvd_fx_delete(fx: ?*Fx) void;
-extern fn hddvd_fx_devices(fx: *Fx, out: [*]Device, max: c_uint) c_uint;
-extern fn hddvd_fx_open(fx: *Fx, id: c_uint, channels: c_uint, fill: *const fn (?*anyopaque, [*]f32, c_uint, c_uint) callconv(.c) void, ctx: ?*anyopaque) c_uint;
+extern fn hddvd_fx_open(fx: *Fx, device_id: [*:0]const u8, channels: c_uint, fill: *const fn (?*anyopaque, [*]f32, c_uint, c_uint) callconv(.c) void, ctx: ?*anyopaque) c_uint;
 extern fn hddvd_fx_close(fx: *Fx) void;
 extern fn hddvd_fx_error(fx: *Fx) [*:0]const u8;
 
 /// VLC's audio output settings (nav_glue.c): whether it plays sound at all, its volume as an amplitude, and its
-/// device's name.
+/// device's name and ID.
 pub const Settings = extern struct {
     audible: bool = true,
     amplitude: f32 = 1,
     device: [256]u8 = @splat(0),
+    device_id: [256]u8 = @splat(0),
 
     pub fn deviceName(s: *const Settings) []const u8 {
         return std.mem.sliceTo(&s.device, 0);
@@ -44,8 +38,10 @@ const idle_close: i64 = 2_000_000;
 
 pub const Output = struct {
     fx: ?*Fx = null,
-    /// The device and rate of the open stream (rate 0: closed).
-    device: c_uint = 0,
+    /// The demux object, parent of the second VLC audio output.
+    parent: ?*anyopaque = null,
+    /// The device ID and rate of the open stream (rate 0: closed).
+    device_id: [256]u8 = @splat(0),
     rate: u32 = 0,
     /// The open device's name (for the log).
     device_name: [256]u8 = @splat(0),
@@ -80,21 +76,22 @@ pub const Output = struct {
     pub fn play(o: *Output, samples: []const f32, channels: usize, rate: u32, rows: ?[2][mix.hd_channels]u8, gain: f32, settings: Settings, now: i64, sound: u64) ?[*:0]const u8 {
         o.stop();
         if (!settings.audible) return null; // VLC itself is silent (no audio output, or the dummy one)
-        if (o.fx == null) o.fx = hddvd_fx_new();
+        if (o.fx == null) o.fx = hddvd_fx_new(o.parent);
         const fx = o.fx orelse return "cannot create an audio output";
-        var devices: [32]Device = undefined;
-        const n = @min(hddvd_fx_devices(fx, &devices, devices.len), devices.len);
-        const id = pickDevice(devices[0..n], settings.deviceName()) orelse return "no audio output device";
-        if (o.rate == 0 or id != o.device) {
+        const id = std.mem.sliceTo(&settings.device_id, 0);
+        if (o.rate == 0 or !std.mem.eql(u8, std.mem.sliceTo(&o.device_id, 0), id)) {
             hddvd_fx_close(fx);
             o.rate = 0;
-            const r = hddvd_fx_open(fx, id, stereo.n, fill, o);
+            const r = hddvd_fx_open(fx, @ptrCast(&settings.device_id), stereo.n, fill, o);
             if (r == 0) return hddvd_fx_error(fx);
-            o.device = id;
             o.rate = r;
-            for (devices[0..n]) |d| if (d.id == id) {
-                o.device_name = d.name;
-            };
+            @memset(&o.device_id, 0);
+            const nid = @min(id.len, o.device_id.len - 1);
+            @memcpy(o.device_id[0..nid], id[0..nid]);
+            @memset(&o.device_name, 0);
+            const name = settings.deviceName();
+            const nn = @min(name.len, o.device_name.len - 1);
+            @memcpy(o.device_name[0..nn], name[0..nn]);
         }
         const out = mix.convertEffect(gpa, samples, channels, rate, stereo, o.rate, rows) catch return "out of memory";
         o.acquire();
@@ -137,7 +134,7 @@ pub const Output = struct {
         }
     }
 
-    /// The audio callback (RtAudio's thread).
+    /// The audio callback (the second VLC audio output's feeder thread).
     fn fill(ctx: ?*anyopaque, out: [*]f32, frames: c_uint, channels: c_uint) callconv(.c) void {
         const o: *Output = @ptrCast(@alignCast(ctx));
         const buf = out[0 .. @as(usize, frames) * channels];
@@ -158,43 +155,9 @@ pub const Output = struct {
     }
 };
 
-/// The device whose name is VLC's device name (CoreAudio's names in RtAudio are "Manufacturer: Name"), else the
-/// default output, else the first.
-fn pickDevice(devices: []const Device, vlc_name: []const u8) ?c_uint {
-    if (vlc_name.len > 0) for (devices) |*d| {
-        const name = std.mem.sliceTo(&d.name, 0);
-        if (std.mem.eql(u8, name, vlc_name)) return d.id;
-        if (std.mem.endsWith(u8, name, vlc_name) and name.len >= vlc_name.len + 2 and
-            std.mem.eql(u8, name[name.len - vlc_name.len - 2 ..][0..2], ": ")) return d.id;
-    };
-    for (devices) |d| if (d.is_default != 0) return d.id;
-    return if (devices.len > 0) devices[0].id else null;
-}
-
 // ---- tests --------------------------------------------------------------------------------------------------
 
 const testing = std.testing;
-
-fn testDevice(id: c_uint, name: []const u8, default: bool) Device {
-    var d: Device = .{ .id = id, .channels = 2, .is_default = @intFromBool(default), .name = @splat(0) };
-    @memcpy(d.name[0..name.len], name);
-    return d;
-}
-
-test "the effect output picks VLC's device by name" {
-    const devices = [_]Device{
-        testDevice(130, "Apple Inc.: MacBook Pro Speakers", true),
-        testDevice(131, "Generic: USB DAC", false),
-        testDevice(132, "Speakers (Realtek(R) Audio)", false),
-    };
-    try testing.expectEqual(@as(?c_uint, 131), pickDevice(&devices, "USB DAC"));
-    try testing.expectEqual(@as(?c_uint, 132), pickDevice(&devices, "Speakers (Realtek(R) Audio)"));
-    // VLC's "System Sound Output Device", an unknown one, or none: the default output.
-    try testing.expectEqual(@as(?c_uint, 130), pickDevice(&devices, "System Sound Output Device"));
-    try testing.expectEqual(@as(?c_uint, 130), pickDevice(&devices, "DAC"));
-    try testing.expectEqual(@as(?c_uint, 130), pickDevice(&devices, ""));
-    try testing.expectEqual(@as(?c_uint, null), pickDevice(&.{}, ""));
-}
 
 test "the effect output's callback plays the sound once, at its gain" {
     var o: Output = .{};
