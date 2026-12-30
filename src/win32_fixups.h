@@ -7,7 +7,7 @@
 #define HDDVD_WIN32_FIXUPS_H
 
 #ifndef _WIN32_WINNT
-# define _WIN32_WINNT 0x0601 /* Windows 7, the VLC 3.0 minimum on x64 */
+# define _WIN32_WINNT 0x0600 /* Windows Vista */
 #endif
 #include <winsock2.h>
 

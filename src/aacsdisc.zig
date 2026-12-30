@@ -17,6 +17,7 @@ const aacs = @import("aacs.zig");
 const aacsdrive = @import("aacsdrive.zig");
 const aacsdrv = @import("aacsdrv.zig");
 const embedded_keys = @import("embedded_keys.zig");
+const win32 = if (builtin.os.tag == .windows) @import("win32.zig") else struct {};
 
 const gpa = std.heap.c_allocator;
 
@@ -339,6 +340,10 @@ fn failureText(f: aacsdrv.Failure) []const u8 {
 
 /// A fresh challenge for the drive handshake (20 bytes, as AACS's nonces are).
 fn newNonce(out: *[20]u8) void {
+    if (builtin.os.tag == .windows) {
+        if (!win32.randomBytes(out)) @panic("BCryptGenRandom failed");
+        return;
+    }
     var t: std.Io.Threaded = .init_single_threaded;
     t.io().randomSecure(out) catch t.io().random(out);
 }
@@ -537,6 +542,8 @@ fn env(name: []const u8) ?[]u8 {
 /// Reads a local file straight from the OS. Not through VLC: a stream would run VLC's stream filters and
 /// playlist probes over it. Zig's own file API uses no C runtime, so nothing crosses VLC's on Windows.
 fn readPath(path: []const u8) ?[]u8 {
+    if (builtin.os.tag == .windows)
+        return win32.readFileAlloc(gpa, path, 64 << 20);
     var t: std.Io.Threaded = .init_single_threaded;
     return std.Io.Dir.cwd().readFileAlloc(t.io(), path, gpa, .limited(64 << 20)) catch null;
 }

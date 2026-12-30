@@ -158,7 +158,7 @@ Build it (needs [Zig](https://ziglang.org) 0.17 and the VLC 3.0 plugin SDK, the 
 ```sh
 zig build --prefix zig-out/macos -Dvlc-sdk=/path/to/vlc-3.0.x/sdk -Dtarget=aarch64-macos       # macOS (Apple silicon)
 zig build --prefix zig-out/macos -Dvlc-sdk=/path/to/vlc-3.0.x/sdk -Dtarget=x86_64-macos        # macOS (Intel)
-zig build --prefix zig-out/win64 -Dvlc-sdk=/path/to/vlc-3.0.x/sdk -Dtarget=x86_64-windows-gnu  # Windows
+zig build --prefix zig-out/win64 -Dvlc-sdk=/path/to/vlc-3.0.x/sdk -Dtarget=x86_64-windows.vista-gnu  # Windows (Vista and later)
 zig build --prefix zig-out/linux -Dvlc-sdk=/path/to/vlc-3.0.x/sdk -Dtarget=x86_64-linux-gnu \
   -Dvlc-lib=/usr/lib/x86_64-linux-gnu                                                         # Linux (x86_64)
 zig build --prefix zig-out/linux -Dvlc-sdk=/path/to/vlc-3.0.x/sdk -Dtarget=aarch64-linux-gnu \

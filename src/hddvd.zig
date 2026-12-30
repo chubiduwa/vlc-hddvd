@@ -11,6 +11,7 @@
 //!   operations.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const vlc = @import("vlc");
 const nav = @import("nav.zig");
 const ifo = @import("ifo.zig");
@@ -25,6 +26,11 @@ const adv = @import("adv/player.zig");
 const Vm = vm_mod.Vm;
 const sector_size = nav.sector_size;
 const gpa = std.heap.c_allocator;
+
+/// On Windows, trap on safety failures instead of installing std.debug's default panic handler: that handler
+/// uses std.Options.debug_io -> std.Io.Threaded, whose Windows code imports Windows 7/8 NTDLL functions and
+/// would keep the DLL from loading on Windows Vista. The other platforms keep the normal panic handler.
+pub const panic = if (builtin.os.tag == .windows) std.debug.no_panic else std.debug.FullPanic(std.debug.defaultPanic);
 
 // C side (module.c, nav_glue.c).
 // The va_list controls take their types from the callback fields: on x86-64 System V, va_list is an array, and a

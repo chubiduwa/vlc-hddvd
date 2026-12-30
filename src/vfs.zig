@@ -7,11 +7,13 @@
 //! the plugin only ever sees plain data.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const vlc = @import("vlc");
 const vlcio = @import("vlcio.zig");
 const udf = @import("udf.zig");
 const aacs = @import("aacs.zig");
 const uri = @import("adv/uri.zig");
+const win32 = if (builtin.os.tag == .windows) @import("win32.zig") else struct {};
 
 pub const Error = error{NotFound} || vlcio.Error || udf.Error;
 
@@ -65,6 +67,12 @@ pub const Fs = struct {
     }
 
     fn canonicalPath(gpa: std.mem.Allocator, path: []const u8) Error![]u8 {
+        if (builtin.os.tag == .windows) {
+            return win32.realPath(gpa, path) catch |err| switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.NotFound,
+            };
+        }
         var threaded: std.Io.Threaded = .init_single_threaded;
         return std.Io.Dir.cwd().realPathFileAlloc(threaded.io(), path, gpa) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
@@ -80,7 +88,7 @@ pub const Fs = struct {
         const base = std.mem.trimEnd(u8, root, "/\\");
         if (resolved.len < base.len) return error.NotFound;
         const prefix = resolved[0..base.len];
-        const matches = if (@import("builtin").os.tag == .windows)
+        const matches = if (builtin.os.tag == .windows)
             std.ascii.eqlIgnoreCase(prefix, base)
         else
             std.mem.eql(u8, prefix, base);

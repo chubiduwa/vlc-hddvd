@@ -17,6 +17,7 @@ const pstore = @import("pstore.zig");
 const manifest = @import("manifest.zig");
 const filecache = @import("filecache.zig");
 const files_mod = @import("script/files.zig");
+const win32 = if (builtin.os.tag == .windows) @import("../win32.zig") else struct {};
 
 const gpa = std.heap.c_allocator;
 
@@ -174,11 +175,8 @@ pub const Access = struct {
 
     /// File dates are calendar dates (scripts read them as Date objects), not VLC's monotonic clock.
     fn wallMs() i64 {
-        if (builtin.os.tag == .windows) {
-            // 100 ns units since 1601.
-            const t = std.os.windows.ntdll.RtlGetSystemTimePrecise();
-            return @divTrunc(t, 10_000) - 11_644_473_600_000;
-        }
+        if (builtin.os.tag == .windows)
+            return win32.wallMs();
         var ts: std.c.timespec = undefined;
         if (std.c.clock_gettime(.REALTIME, &ts) != 0) return 0;
         return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);

@@ -82,6 +82,7 @@ pub fn build(b: *std.Build) void {
         .windows => {
             mod.addObjectFile(.{ .cwd_relative = b.fmt("{s}/libvlccore.lib", .{vlc_lib orelse b.fmt("{s}/lib", .{vlc_sdk})}) });
             mod.linkSystemLibrary("ws2_32", .{});
+            mod.linkSystemLibrary("bcrypt", .{});
         },
         else => {
             const dir = vlc_lib orelse if (target.result.os.tag == .macos) b.fmt("{s}/Contents/MacOS/lib", .{vlc_app}) else null;
@@ -162,7 +163,7 @@ const QuickJs = struct {
         var flags: std.ArrayList([]const u8) = .empty;
         flags.appendSlice(b.allocator, &.{ "-std=gnu11", "-funsigned-char", "-fno-sanitize=undefined", "-w", "-D_GNU_SOURCE" }) catch @panic("OOM");
         if (!asserts) flags.append(b.allocator, "-DNDEBUG") catch @panic("OOM");
-        if (target.result.os.tag == .windows) flags.appendSlice(b.allocator, &.{ "-DWIN32_LEAN_AND_MEAN", "-D_WIN32_WINNT=0x0601" }) catch @panic("OOM");
+        if (target.result.os.tag == .windows) flags.appendSlice(b.allocator, &.{ "-DWIN32_LEAN_AND_MEAN", "-D_WIN32_WINNT=0x0600" }) catch @panic("OOM");
         m.addIncludePath(q.dir);
         m.addCSourceFile(.{ .file = q.patched, .flags = flags.items });
         m.addCSourceFiles(.{ .root = q.dir, .files = &.{ "dtoa.c", "libregexp.c", "libunicode.c" }, .flags = flags.items });
