@@ -45,6 +45,9 @@ const Resume = struct {
     pgcn: u16,
     celln: u16,
     sprm: [5]u16, // SPRM4..8
+    remaining_plays: u16 = 0,
+    shuffle_used: [8]u64 = @splat(0),
+    shuffle_count: u16 = 0,
 };
 
 pub const Vm = struct {
@@ -56,6 +59,11 @@ pub const Vm = struct {
     gprm_counter: [64]bool = @splat(false),
     sprm: [32]u16 = @splat(0),
     rng: std.Random.DefaultPrng,
+    /// Random/shuffle PGC playback: presentations left after the current one, and the
+    /// set of programs already presented in the current shuffle pass.
+    remaining_plays: u16 = 0,
+    shuffle_used: [8]u64 = @splat(0),
+    shuffle_count: u16 = 0,
 
     domain: Domain = .fp,
     /// VTS of VTSM_DOM / TT_DOM (1-based).
@@ -488,6 +496,64 @@ pub const Vm = struct {
         vm.playPgc(1, true);
     }
 
+    const PlaybackMode = enum { sequential, random, shuffle };
+
+    fn playbackMode(vm: *const Vm) PlaybackMode {
+        const p = vm.pgc() orelse return .sequential;
+        // Menus and the First Play PGC are always sequential (5.2.3.2).
+        if (vm.domain != .tt) return .sequential;
+        const m = p.playback_mode & 0x3ff;
+        if (m == 0 or (m & 0x1ff) == 0) return .sequential; // 0x200 is reserved
+        return if ((m & 0x200) != 0) .shuffle else .random;
+    }
+
+    fn chooseRandomProgram(vm: *Vm, p: *const nav.Pgc) u16 {
+        const n: u16 = @intCast(p.program_cells.len);
+        if (n == 0) return 0;
+        return @intCast(vm.rng.random().intRangeAtMost(u32, 1, n));
+    }
+
+    /// Picks a program not yet presented in this shuffle pass; resets the history after all programs.
+    fn chooseShuffleProgram(vm: *Vm, p: *const nav.Pgc) u16 {
+        const n: u16 = @intCast(p.program_cells.len);
+        if (n == 0) return 0;
+        if (vm.shuffle_count >= n) {
+            vm.shuffle_used = @splat(0);
+            vm.shuffle_count = 0;
+        }
+        const avail: u16 = n - vm.shuffle_count;
+        const pick = vm.rng.random().uintLessThan(u16, avail);
+        var seen: u16 = 0;
+        var i: u16 = 0;
+        while (i < n) : (i += 1) {
+            const mask = @as(u64, 1) << @intCast(i);
+            if (vm.shuffle_used[i >> 6] & mask != 0) continue;
+            if (seen == pick) {
+                vm.shuffle_used[i >> 6] |= mask;
+                vm.shuffle_count += 1;
+                return i + 1;
+            }
+            seen += 1;
+        }
+        return n;
+    }
+
+    /// Presentation initialization phase: start shuffle/random playback or the requested sequential program.
+    fn presentationInit(vm: *Vm, pgn: u16) void {
+        const p = vm.pgc() orelse return vm.stop();
+        if (p.program_cells.len == 0) return vm.pgcEnd();
+        switch (vm.playbackMode()) {
+            .sequential => vm.playProgram(pgn),
+            .random, .shuffle => {
+                vm.remaining_plays = p.playback_mode & 0x1ff;
+                vm.shuffle_used = @splat(0);
+                vm.shuffle_count = 0;
+                const n = if (vm.playbackMode() == .shuffle) vm.chooseShuffleProgram(p) else vm.chooseRandomProgram(p);
+                vm.playProgramCells(n);
+            },
+        }
+    }
+
     /// Starts PGC `n` of the current domain: pre-commands (unless `run_pre` is false), then program `pgn`.
     fn playPgc(vm: *Vm, pgn: u16, run_pre: bool) void {
         const p = vm.pgc() orelse return vm.stop();
@@ -495,14 +561,35 @@ pub const Vm = struct {
             if (vm.run(p.pre)) |l| return vm.link(l);
         }
         if (p.cells.len == 0) return vm.pgcEnd();
-        vm.playProgram(pgn);
+        vm.presentationInit(pgn);
     }
 
-    fn playProgram(vm: *Vm, pgn: u16) void {
+    fn playProgramCells(vm: *Vm, pgn: u16) void {
         const p = vm.pgc() orelse return vm.stop();
         if (pgn == 0 or pgn > p.program_cells.len) return vm.pgcEnd();
         vm.pgn = pgn;
         vm.playCell(p.program_cells[pgn - 1]);
+    }
+
+    fn playProgram(vm: *Vm, pgn: u16) void {
+        vm.playProgramCells(pgn);
+    }
+
+    /// Last cell (1-based) of program `pgn`.
+    fn programLastCell(p: *const nav.Pgc, pgn: u16) u16 {
+        if (pgn >= p.program_cells.len) return @intCast(p.cells.len);
+        return p.program_cells[pgn] - 1;
+    }
+
+    /// The current program is finished: random/shuffle picks the next one, or the PGC ends.
+    fn programDone(vm: *Vm) void {
+        const p = vm.pgc() orelse return vm.stop();
+        if (vm.playbackMode() == .sequential) return vm.pgcEnd();
+        if (vm.remaining_plays == 0) return vm.pgcEnd();
+        vm.remaining_plays -= 1;
+        const n = if (vm.playbackMode() == .shuffle) vm.chooseShuffleProgram(p) else vm.chooseRandomProgram(p);
+        if (n == 0) return vm.pgcEnd();
+        vm.playProgramCells(n);
     }
 
     /// Starts cell `n` (1-based) of the current PGC, picking the current angle inside an angle block.
@@ -576,6 +663,10 @@ pub const Vm = struct {
         if (c.block_type == 1 and c.block_mode != 0 and c.block_mode != 3) {
             while (next <= p.cells.len and p.cells[next - 1].block_mode != 0 and p.cells[next - 2].block_mode != 3) next += 1;
         }
+        if (vm.playbackMode() != .sequential) {
+            if (next > programLastCell(p, vm.pgn)) return vm.programDone();
+            return vm.playCell(next);
+        }
         if (next > p.cells.len) return vm.pgcEnd();
         vm.playCell(next);
     }
@@ -616,8 +707,25 @@ pub const Vm = struct {
                 2 => if (p != null and vm.celln < p.?.cells.len) vm.playCell(vm.celln + 1) else vm.pgcEnd(),
                 3 => vm.playCell(@max(vm.celln, 2) - 1),
                 5 => vm.playProgram(vm.pgn),
-                6 => if (p != null and vm.pgn < p.?.program_cells.len) vm.playProgram(vm.pgn + 1) else vm.pgcPost(),
-                7 => if (vm.pgn > 1) vm.playProgram(vm.pgn - 1) else if (p != null and p.?.prev_pgcn != 0) vm.toPgc(p.?.prev_pgcn) else vm.playProgram(1),
+                6 => {
+                    if (vm.playbackMode() != .sequential) {
+                        if (vm.remaining_plays > 0)
+                            vm.programDone()
+                        else if (p != null and p.?.next_pgcn != 0)
+                            vm.pgcEnd();
+                    } else if (p != null and vm.pgn < p.?.program_cells.len) {
+                        vm.playProgram(vm.pgn + 1);
+                    } else vm.pgcPost();
+                },
+                7 => {
+                    if (vm.playbackMode() != .sequential) {
+                        if (p != null and p.?.prev_pgcn != 0) vm.toPgc(p.?.prev_pgcn);
+                    } else if (vm.pgn > 1) {
+                        vm.playProgram(vm.pgn - 1);
+                    } else if (p != null and p.?.prev_pgcn != 0) {
+                        vm.toPgc(p.?.prev_pgcn);
+                    } else vm.playProgram(1);
+                },
                 9 => vm.toPgc(vm.pgcn),
                 0xA => if (p != null and p.?.next_pgcn != 0) vm.toPgc(p.?.next_pgcn),
                 0xB => if (p != null and p.?.prev_pgcn != 0) vm.toPgc(p.?.prev_pgcn),
@@ -630,8 +738,8 @@ pub const Vm = struct {
             },
             .pgcn => |n| vm.toPgc(n),
             .pttn => |n| vm.toPtt(n, false),
-            .pgn => |n| vm.playProgram(n),
-            .cn => |n| vm.playCell(n),
+            .pgn => |n| if (vm.playbackMode() == .sequential) vm.playProgram(n),
+            .cn => |n| if (vm.playbackMode() == .sequential) vm.playCell(n),
             .exit => {
                 vm.rsm = null;
                 vm.stop();
@@ -741,6 +849,9 @@ pub const Vm = struct {
             .pgcn = vm.pgcn,
             .celln = if (cell_n != 0) cell_n else vm.celln,
             .sprm = vm.sprm[4..9].*,
+            .remaining_plays = vm.remaining_plays,
+            .shuffle_used = vm.shuffle_used,
+            .shuffle_count = vm.shuffle_count,
         };
     }
 
@@ -754,6 +865,9 @@ pub const Vm = struct {
         vm.vtsn = r.vtsn;
         vm.pgcn = r.pgcn;
         vm.sprm[4..9].* = r.sprm;
+        vm.remaining_plays = r.remaining_plays;
+        vm.shuffle_used = r.shuffle_used;
+        vm.shuffle_count = r.shuffle_count;
         const p = vm.pgc() orelse return vm.stop();
         if (p.resume_cmds.len > 0) {
             if (vm.run(p.resume_cmds)) |l| return vm.link(l);
@@ -1134,3 +1248,88 @@ test "Title_Play resets the GPRMs except presets; PTT_Play within a title skips 
     try testing.expectEqual(.{ 0, 5 }, .{ vm.gprm[0], vm.gprm[1] });
     try testing.expectEqual(.{ 2, 1 }, vm.titleChapter());
 }
+
+test "random PGC plays the repeat count and can choose the same program again" {
+    var cells: [3]nav.Cell = .{ testCell(0, 0, 0, 0), testCell(10, 0, 0, 0), testCell(20, 0, 0, 0) };
+    var programs = [_]u16{ 1, 2, 3 };
+    var pgc = testPgc(&cells, &programs);
+    pgc.playback_mode = 0x002; // random, lower nine bits = 2 repeats -> 3 presentations
+    pgc.entry = true;
+    pgc.vts_ttn = 1;
+    var pgcs = [_]nav.Pgc{pgc};
+    var ptt_list = [_]nav.Ptt{.{ .pgcn = 1, .pgn = 1 }};
+    var ptts = [_][]nav.Ptt{&ptt_list};
+    var titles = [_]nav.Title{.{ .vtsn = 1, .vts_ttn = 1, .n_ptt = 1, .pb_ty = 0x40, .chapter_us = &.{}, .duration_us = 0 }};
+    var vts = [_]nav.Vts{.{ .title_pgcs = &pgcs, .ptts = &ptts, .menus = &.{}, .title_evos = &.{}, .menu_evos = &.{} }};
+    var disc: nav.Disc = .{ .arena = std.heap.ArenaAllocator.init(testing.allocator), .fp_pgc = null, .vmgm = &.{}, .vmgm_evos = &.{}, .titles = &titles, .vts = &vts };
+    defer disc.arena.deinit();
+
+    var vm = Vm.init(&disc, 123);
+    vm.titlePlay(1);
+    var plays: [3]u16 = undefined;
+    for (&plays, 0..) |*p, i| {
+        p.* = vm.pgn;
+        try testing.expect(vm.pgn >= 1 and vm.pgn <= 3);
+        if (i + 1 < plays.len) try testing.expectEqual(Phase.play_cell, vm.phase);
+        vm.cellPresented();
+    }
+    try testing.expectEqual(Phase.stopped, vm.phase);
+}
+
+test "shuffle PGC visits every program once per pass and resets the history" {
+    var cells: [3]nav.Cell = .{ testCell(0, 0, 0, 0), testCell(10, 0, 0, 0), testCell(20, 0, 0, 0) };
+    var programs = [_]u16{ 1, 2, 3 };
+    var pgc = testPgc(&cells, &programs);
+    pgc.playback_mode = 0x205; // shuffle, lower nine bits = 5 repeats -> 6 presentations
+    pgc.entry = true;
+    pgc.vts_ttn = 1;
+    var pgcs = [_]nav.Pgc{pgc};
+    var ptt_list = [_]nav.Ptt{.{ .pgcn = 1, .pgn = 1 }};
+    var ptts = [_][]nav.Ptt{&ptt_list};
+    var titles = [_]nav.Title{.{ .vtsn = 1, .vts_ttn = 1, .n_ptt = 1, .pb_ty = 0x40, .chapter_us = &.{}, .duration_us = 0 }};
+    var vts = [_]nav.Vts{.{ .title_pgcs = &pgcs, .ptts = &ptts, .menus = &.{}, .title_evos = &.{}, .menu_evos = &.{} }};
+    var disc: nav.Disc = .{ .arena = std.heap.ArenaAllocator.init(testing.allocator), .fp_pgc = null, .vmgm = &.{}, .vmgm_evos = &.{}, .titles = &titles, .vts = &vts };
+    defer disc.arena.deinit();
+
+    var vm = Vm.init(&disc, 9);
+    vm.titlePlay(1);
+    var seen: [2][4]bool = @splat(@splat(false));
+    for (0..6) |i| {
+        const pass = i / 3;
+        const p = vm.pgn;
+        try testing.expect(p >= 1 and p <= 3);
+        try testing.expect(!seen[pass][p]);
+        seen[pass][p] = true;
+        if (i < 5) try testing.expectEqual(Phase.play_cell, vm.phase);
+        vm.cellPresented();
+    }
+    try testing.expectEqual(Phase.stopped, vm.phase);
+    for (seen) |pass| try testing.expect(pass[1] and pass[2] and pass[3]);
+}
+
+test "a random/shuffle PGC still follows the post-commands" {
+    var cells: [2]nav.Cell = .{ testCell(0, 0, 0, 0), testCell(10, 0, 0, 0) };
+    var programs = [_]u16{ 1, 2 };
+    var pgc = testPgc(&cells, &programs);
+    pgc.playback_mode = 0x201; // shuffle, lower nine bits = 1 -> 2 presentations
+    pgc.still = 2;
+    pgc.entry = true;
+    pgc.vts_ttn = 1;
+    var pgcs = [_]nav.Pgc{pgc};
+    var ptt_list = [_]nav.Ptt{.{ .pgcn = 1, .pgn = 1 }};
+    var ptts = [_][]nav.Ptt{&ptt_list};
+    var titles = [_]nav.Title{.{ .vtsn = 1, .vts_ttn = 1, .n_ptt = 1, .pb_ty = 0x40, .chapter_us = &.{}, .duration_us = 0 }};
+    var vts = [_]nav.Vts{.{ .title_pgcs = &pgcs, .ptts = &ptts, .menus = &.{}, .title_evos = &.{}, .menu_evos = &.{} }};
+    var disc: nav.Disc = .{ .arena = std.heap.ArenaAllocator.init(testing.allocator), .fp_pgc = null, .vmgm = &.{}, .vmgm_evos = &.{}, .titles = &titles, .vts = &vts };
+    defer disc.arena.deinit();
+
+    var vm = Vm.init(&disc, 3);
+    vm.titlePlay(1);
+    vm.cellPresented();
+    try testing.expectEqual(Phase.play_cell, vm.phase);
+    vm.cellPresented();
+    try testing.expectEqual(.{ Phase.pgc_still, 2 }, .{ vm.phase, vm.still });
+    vm.stillDone();
+    try testing.expectEqual(Phase.stopped, vm.phase);
+}
+
