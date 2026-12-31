@@ -1,7 +1,7 @@
 //! Builds libhddvd_plugin.{dylib,dll,so}, a VLC 3.0 plugin.
 //!
 //!   zig build                                   # native (macOS arm64 here)
-//!   zig build -Dtarget=x86_64-windows-gnu       # Windows x64 DLL
+//!   zig build "-Dtarget=x86_64-windows.vista-gnu" # Windows x64 DLL (Vista and later)
 //!   zig build -Dtarget=x86_64-macos             # Intel Mac
 //!   zig build -Dvlc-sdk=/usr                    # Linux, with the distribution's libvlccore-dev
 //!

@@ -149,7 +149,7 @@ jobs:
           name: vlc-sdk
           path: ${{ runner.temp }}/vlc-sdk
       - run: zig build test --summary all
-      - run: zig build --release --prefix zig-out/windows-x86_64 -Dtarget=x86_64-windows.vista-gnu "-Dvlc-sdk=${{ runner.temp }}/vlc-sdk"
+      - run: zig build --release --prefix zig-out/windows-x86_64 "-Dtarget=x86_64-windows.vista-gnu" "-Dvlc-sdk=${{ runner.temp }}/vlc-sdk"
       - uses: actions/upload-artifact@v4
         with:
           name: hddvd-windows-x86_64
