@@ -77,6 +77,7 @@ pub fn build(b: *std.Build) void {
     mod.addIncludePath(b.path("src"));
     mod.addIncludePath(vlc_include);
     mod.addCSourceFiles(.{ .files = &.{ "src/module.c", "src/nav_glue.c", "src/spu_glue.c", "src/codec_glue.c", "src/aacsdrv.c", "src/crt.c", "src/fx_glue.c" }, .flags = &common_flags });
+    if (target.result.os.tag == .macos) addMacosFrameworkPath(b, mod, target);
 
     switch (target.result.os.tag) {
         .windows => {
@@ -128,6 +129,29 @@ fn addStb(b: *std.Build, m: *std.Build.Module, stb_dir: std.Build.LazyPath) void
     m.addIncludePath(stb_dir);
     m.addCSourceFiles(.{ .files = &.{"src/stb.c"}, .flags = &.{ "-std=gnu11", "-fno-sanitize=undefined" } });
     _ = b;
+}
+
+/// macOS framework search path from the system SDK, needed for system framework headers such as
+/// <IOKit/storage/IODVDMediaBSDClient.h> (in src/aacsdrv.c), which are not in Zig's bundled macOS headers.
+/// Zig only resolves this itself through its native-target detection (`NativePaths`, via `xcrun`); with an
+/// explicit -Dtarget it has no framework search paths at all, so even a native-arch build like
+/// -Dtarget=aarch64-macos on a Mac fails to find them.
+fn addMacosFrameworkPath(b: *std.Build, m: *std.Build.Module, target: std.Build.ResolvedTarget) void {
+    if (b.graph.host.result.os.tag != .macos) return;
+    const sdk: ?[]const u8 = sdk: {
+        if (b.graph.environ_map.get("SDKROOT")) |p| if (p.len > 0) break :sdk p;
+        if (!std.zig.system.darwin.isSdkInstalled(b.graph.arena, b.graph.io)) break :sdk null;
+        break :sdk std.zig.system.darwin.getSdk(b.graph.arena, b.graph.io, &target.result);
+    };
+    if (sdk) |s| {
+        // The SDK path becomes include/link flags, resolved from state the configuration cache
+        // cannot track (xcrun, env), so the resolved configuration must not be reused.
+        b.graph.poisonCache();
+        m.addSystemFrameworkPath(.{ .cwd_relative = b.fmt("{s}/System/Library/Frameworks", .{s}) });
+        // Framework stubs re-export libraries like libobjc.A.dylib, resolved in the SDK's usr/lib
+        // (what NativePaths does for native builds; SIP no longer pastes dylibs into /usr/lib).
+        m.addLibraryPath(.{ .cwd_relative = b.fmt("{s}/usr/lib", .{s}) });
+    }
 }
 
 const QuickJs = struct {
