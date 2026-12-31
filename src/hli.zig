@@ -180,6 +180,15 @@ pub fn highlight(h: *const Hli, btn: u8, action: bool, palette: *const [16]u32) 
     return out;
 }
 
+/// Button number (BTNN, 1-based) for a user numeric selection number: U_BTNN = BTNN + BTN_OFN, and only
+/// BTNN 1..NSL_BTN_Ns can be selected numerically. Returns 0 when no button matches.
+pub fn numericButton(h: *const Hli, user_number: u16) u8 {
+    if (user_number <= h.offset) return 0;
+    const btn = user_number - h.offset;
+    if (btn > h.n_numeric or btn > h.n_buttons) return 0;
+    return @intCast(btn);
+}
+
 /// Button at video coordinates (x, y), or 0.
 pub fn hit(h: *const Hli, x: i32, y: i32) u8 {
     for (h.buttons[0..h.n_buttons], 1..) |b, i| {
@@ -356,5 +365,19 @@ test "an HLI_SS 11 renewal replaces only the button commands" {
     try testing.expectEqual(2, cur.force_select);
     try testing.expectEqual(111, cur.buttons[0].sx);
     try testing.expectEqual(90_000, cur.start_ptm);
+}
+test "numeric button selection uses BTN_OFN and NSL_BTN_Ns" {
+    var raw = testHli();
+    raw[22] = 4; // BTN_OFN: buttons 1..2 have user numbers 5 and 6
+    raw[24] = 1; // NSL_BTN_Ns: only button 1 can be chosen numerically
+    const h = parse(&raw).?;
+    try testing.expectEqual(1, numericButton(&h, 5));
+    try testing.expectEqual(0, numericButton(&h, 4));
+    try testing.expectEqual(0, numericButton(&h, 6)); // button 2 is beyond NSL_BTN_Ns
+    try testing.expectEqual(0, numericButton(&h, 0));
+    raw[24] = 2;
+    const h2 = parse(&raw).?;
+    try testing.expectEqual(2, numericButton(&h2, 6));
+    try testing.expectEqual(0, numericButton(&h2, 7));
 }
 

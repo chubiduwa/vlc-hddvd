@@ -47,6 +47,7 @@ extern fn hddvd_set_update(demux: *vlc.demux_t, flags: c_uint, title: c_int, see
 extern fn hddvd_mouse_new(demux: *vlc.demux_t) ?*anyopaque;
 extern fn hddvd_mouse_delete(demux: *vlc.demux_t, m: ?*anyopaque) void;
 extern fn hddvd_mouse_poll(m: ?*anyopaque, x: *c_int, y: *c_int) c_int;
+extern fn hddvd_key_poll(m: ?*anyopaque) u32;
 extern fn hddvd_esout_new(demux: *vlc.demux_t) ?*vlc.es_out_t;
 extern fn hddvd_esout_delete(out: ?*vlc.es_out_t) void;
 extern fn hddvd_es_select(demux: *vlc.demux_t, es: *vlc.es_out_id_t, on: bool) void;
@@ -545,6 +546,20 @@ fn navigate(demux: *vlc.demux_t, dir: hli.Dir) void {
     if (target != 0 and target != cur) selectButton(demux, target, true);
 }
 
+/// Digit keys are the remote's numeric selection: VLC key codes '1'..'9' select U_BTNN 1..9, '0' selects 10.
+fn pollKeys(demux: *vlc.demux_t) void {
+    const sys = sysOf(demux);
+    while (true) {
+        const k = hddvd_key_poll(sys.mouse);
+        if (k == 0) break;
+        if (k < '0' or k > '9') continue;
+        if (!buttonsUsable(sys)) continue;
+        const user_number: u16 = if (k == '0') 10 else @intCast(k - '0');
+        const btn = hli.numericButton(&sys.hli.?, user_number);
+        if (btn != 0) activateButton(demux, btn);
+    }
+}
+
 fn pollMouse(demux: *vlc.demux_t) void {
     const sys = sysOf(demux);
     var x: c_int = 0;
@@ -574,6 +589,7 @@ fn demuxOne(demux_c: [*c]vlc.demux_t) callconv(.c) c_int {
     if (sys.vm.generation != gen) syncCell(demux, .natural);
     if (tickHli(demux, false)) syncCell(demux, .user);
     pollMouse(demux);
+    pollKeys(demux);
     syncCell(demux, .natural);
     if (sys.reset_wait) {
         hddvd_sleep_ms(10);
