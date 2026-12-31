@@ -602,7 +602,7 @@ pub const Apps = struct {
             s.log("application {s}: no markup", .{a.src});
             return;
         };
-        const p = Page.load(s.gpa, s.cfg.loader, markup, s.h) catch |err| {
+        const p = Page.loadWithHost(s.gpa, s.cfg.loader, markup, s.h, if (a.script) |sc| sc.xpathHost() else .{}) catch |err| {
             s.log("application {s}: cannot load {s} ({s})", .{ a.src, markup, @errorName(err) });
             return;
         };
@@ -1335,7 +1335,7 @@ pub const Apps = struct {
     /// (§7.7.5.2).
     fn linkTo(s: *Apps, a: *App, u: []const u8, now: u64) void {
         const p = a.page orelse return;
-        const next_page = Page.load(s.gpa, s.cfg.loader, u, s.h) catch |err| {
+        const next_page = Page.loadWithHost(s.gpa, s.cfg.loader, u, s.h, if (a.script) |sc| sc.xpathHost() else .{}) catch |err| {
             s.log("application {s}: link to {s} failed ({s})", .{ a.src, u, @errorName(err) });
             return;
         };

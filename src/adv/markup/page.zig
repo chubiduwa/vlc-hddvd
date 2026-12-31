@@ -147,12 +147,22 @@ pub const Page = struct {
 
     /// Loads the page at `doc_uri`, processing its includes.
     pub fn load(gpa: std.mem.Allocator, loader: Loader, doc_uri: []const u8, aperture_h: u32) Error!*Page {
+        return loadWithHost(gpa, loader, doc_uri, aperture_h, .{});
+    }
+
+    /// Loads the page with the application's XPath host already available to include conditions (variables,
+    /// system parameters, GPRM/SPRM).
+    pub fn loadWithHost(gpa: std.mem.Allocator, loader: Loader, doc_uri: []const u8, aperture_h: u32, host: xpath.Host) Error!*Page {
         const bytes = loader.read(loader.ctx, doc_uri) catch return error.BadPage;
         defer gpa.free(bytes);
-        return fromBytes(gpa, loader, bytes, doc_uri, aperture_h);
+        return fromBytesWithHost(gpa, loader, bytes, doc_uri, aperture_h, host);
     }
 
     pub fn fromBytes(gpa: std.mem.Allocator, loader: ?Loader, bytes: []const u8, doc_uri: []const u8, aperture_h: u32) Error!*Page {
+        return fromBytesWithHost(gpa, loader, bytes, doc_uri, aperture_h, .{});
+    }
+
+    pub fn fromBytesWithHost(gpa: std.mem.Allocator, loader: ?Loader, bytes: []const u8, doc_uri: []const u8, aperture_h: u32, host: xpath.Host) Error!*Page {
         const doc = dom.parse(gpa, bytes, null) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.BadPage;
         errdefer doc.destroy();
         doc.uri = try gpa.dupe(u8, doc_uri);
@@ -160,7 +170,7 @@ pub const Page = struct {
         if (!root.is(core_ns, "root")) return error.BadPage;
         const p = try gpa.create(Page);
         errdefer gpa.destroy(p);
-        p.* = .{ .gpa = gpa, .doc = doc, .arena = .init(gpa), .aperture_h = aperture_h };
+        p.* = .{ .gpa = gpa, .doc = doc, .arena = .init(gpa), .aperture_h = aperture_h, .xpath_host = host };
         errdefer p.arena.deinit();
         p.body = root.child(core_ns, "body");
         try p.includes(loader);
@@ -783,3 +793,40 @@ test "a malformed include makes the page invalid" {
     try testing.expectError(error.BadPage, Page.load(testing.allocator, files.loader(), "file:///a/p.xmu", 1080));
     try testing.expectError(error.BadPage, Page.fromBytes(testing.allocator, null, "<root/>", "file:///a/q.xmu", 1080));
 }
+
+test "include conditions see the XPath host (variables, GPRM, SPRM)" {
+    var files: MemLoader = .{ .files = &.{
+        .{
+            "file:///a/p.xmu",
+            \\<root xmlns="http://www.dvdforum.org/2005/ihd" xml:lang="en"><body>
+            \\ <include href="yes.xmu" condition="$lang = 'en' and GPRM(1) = 2 and SPRM(8) = 1"/>
+            \\ <include href="no.xmu" condition="$lang = 'fr'"/>
+            \\</body></root>
+        },
+        .{ "file:///a/yes.xmu", "<div xmlns=\"http://www.dvdforum.org/2005/ihd\" id=\"inc\"/>" },
+        .{ "file:///a/no.xmu", "<div xmlns=\"http://www.dvdforum.org/2005/ihd\" id=\"nope\"/>" },
+    } };
+    const TestHost = struct {
+        fn variable(_: ?*anyopaque, ns: []const u8, local: []const u8) ?xpath.Value {
+            if (ns.len == 0 and std.mem.eql(u8, local, "lang")) return .{ .string = "en" };
+            return null;
+        }
+        fn gprm(_: ?*anyopaque, i: u32) i64 {
+            return if (i == 1) 2 else 0;
+        }
+        fn sprm(_: ?*anyopaque, i: u32) i64 {
+            return if (i == 8) 1 else 0;
+        }
+    };
+    const host: xpath.Host = .{ .variable = TestHost.variable, .gprm = TestHost.gprm, .sprm = TestHost.sprm };
+    const p = try Page.loadWithHost(testing.allocator, files.loader(), "file:///a/p.xmu", 1080, host);
+    defer p.destroy();
+    try testing.expect(p.doc.getElementById("inc") != null);
+    try testing.expect(p.doc.getElementById("nope") == null);
+    // Without the host, the variables and GPRM/SPRM are unbound, so the condition is false.
+    const plain = try Page.load(testing.allocator, files.loader(), "file:///a/p.xmu", 1080);
+    defer plain.destroy();
+    try testing.expect(plain.doc.getElementById("inc") == null);
+    try testing.expect(plain.doc.getElementById("nope") == null);
+}
+

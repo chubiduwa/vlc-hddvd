@@ -470,7 +470,7 @@ pub const Script = struct {
     /// The XPath host of the application's page (its markup's timing, include conditions): the variables the
     /// script set on the page document (setXPathVariable, Z.12.7.2), then the system parameters (Annex W.2),
     /// and GPRM()/SPRM() (Z.10.30).
-    fn xpathHost(s: *Script) xpath.Host {
+    pub fn xpathHost(s: *Script) xpath.Host {
         return .{ .ctx = s, .variable = pageVariable, .gprm = gprmOf, .sprm = sprmOf };
     }
 
