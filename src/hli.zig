@@ -25,6 +25,7 @@ pub const Hli = struct {
     start_ptm: u32,
     end_ptm: u32,
     select_end_ptm: u32,
+    cmd_chg_s_ptm: u32,
     n_buttons: u8,
     n_numeric: u8,
     offset: u8,
@@ -84,6 +85,7 @@ pub fn parse(b: *const [hli_size]u8) ?Hli {
         .start_ptm = be32(b, 4),
         .end_ptm = be32(b, 8),
         .select_end_ptm = be32(b, 12),
+        .cmd_chg_s_ptm = be32(b, 16),
         .n_buttons = b[23] & 0x3f,
         .n_numeric = b[24] & 0x3f,
         .offset = b[22],
@@ -117,6 +119,26 @@ pub fn parse(b: *const [hli_size]u8) ?Hli {
     }
     if (h.n_buttons > 48) h.n_buttons = 48;
     return h;
+}
+
+/// The button commands of an HLI_SS 11 renewal: it changes only the commands, from CMD_CHG_S_PTM on.
+pub const CmdChange = struct {
+    ptm: u32,
+    n_buttons: u8,
+    cmds: [48][8]nav.Cmd,
+};
+
+pub fn cmdChange(h: *const Hli) CmdChange {
+    var c: CmdChange = .{ .ptm = h.cmd_chg_s_ptm, .n_buttons = h.n_buttons, .cmds = undefined };
+    for (0..h.n_buttons) |i| c.cmds[i] = h.buttons[i].cmds;
+    return c;
+}
+
+/// Replaces the current HLI's button commands with those of an HLI_SS 11 renewal. Other button data,
+/// the selected/activated button and the timeline stay as they are.
+pub fn applyCmdChange(h: *Hli, c: *const CmdChange) void {
+    const n = @min(@as(u8, h.n_buttons), c.n_buttons);
+    for (0..n) |i| h.buttons[i].cmds = c.cmds[i];
 }
 
 /// Sub-picture alpha of a 2-bit contrast k: transparent at 0, otherwise (k+1)/16.
@@ -302,3 +324,37 @@ test "hit-testing is inclusive of the rectangle edges" {
     try testing.expectEqual(0, hit(&h, 350, 225));
     try testing.expectEqual(0, hit(&h, 500, 251));
 }
+test "HLI_SS 10 and 11 and CMD_CHG_S_PTM parse" {
+    var raw = testHli();
+    std.mem.writeInt(u16, raw[2..4], 2, .big);
+    std.mem.writeInt(u32, raw[16..20], 123_456, .big);
+    const same = parse(&raw).?;
+    try testing.expectEqual(2, same.status);
+    try testing.expectEqual(123_456, same.cmd_chg_s_ptm);
+    std.mem.writeInt(u16, raw[2..4], 3, .big);
+    const changed = parse(&raw).?;
+    try testing.expectEqual(3, changed.status);
+    try testing.expectEqual(123_456, changed.cmd_chg_s_ptm);
+}
+
+test "an HLI_SS 11 renewal replaces only the button commands" {
+    var raw = testHli();
+    std.mem.writeInt(u16, raw[2..4], 3, .big);
+    std.mem.writeInt(u32, raw[16..20], 150_000, .big);
+    // Change button 1's first command.
+    raw[6228 + 10] = 0x72;
+    const renewal = parse(&raw).?;
+    var cur = parse(&testHli()).?;
+    // Keep the HLI's other data distinct to detect any overwrite.
+    cur.force_select = 2;
+    cur.buttons[0].sx = 111;
+    const c = cmdChange(&renewal);
+    try testing.expectEqual(150_000, c.ptm);
+    applyCmdChange(&cur, &c);
+    try testing.expectEqual(@as(u8, 0x72), cur.buttons[0].cmds[0][0]);
+    try testing.expectEqual(@as(u8, 0x71), cur.buttons[1].cmds[0][0]);
+    try testing.expectEqual(2, cur.force_select);
+    try testing.expectEqual(111, cur.buttons[0].sx);
+    try testing.expectEqual(90_000, cur.start_ptm);
+}
+

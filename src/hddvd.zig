@@ -130,6 +130,9 @@ const Sys = struct {
     /// HLIs read but not yet on screen (in stream order); the current one is `hli`.
     pending: [4]hli.Hli = undefined,
     n_pending: usize = 0,
+    /// HLI_SS 11 command renewals read but not yet in effect (CMD_CHG_S_PTM).
+    changes: [4]hli.CmdChange = undefined,
+    n_changes: usize = 0,
     hli: ?hli.Hli = null,
     /// The current HLI's button-selection period is over (BTN_SL_E_PTM).
     selection_ended: bool = false,
@@ -352,6 +355,20 @@ fn newHli(sys: *Sys, h: hli.Hli) void {
     if (p.hli_off) return;
     if (h.n_buttons == 0) return;
     const demux = current_demux orelse return;
+    // HLI_SS 10 repeats the previous HLI unchanged; HLI_SS 11 renews only its button commands, from
+    // CMD_CHG_S_PTM on (5.2.8.2).
+    if (h.status == 2) return;
+    if (h.status == 3) {
+        log(asObj(demux), vlc.VLC_MSG_DBG, @src(), "HLI command change at %u", .{h.cmd_chg_s_ptm});
+        if (sys.n_changes == sys.changes.len) {
+            pushCmdChange(demux, sys.changes[0]);
+            std.mem.copyForwards(hli.CmdChange, sys.changes[0 .. sys.changes.len - 1], sys.changes[1..]);
+            sys.n_changes -= 1;
+        }
+        sys.changes[sys.n_changes] = hli.cmdChange(&h);
+        sys.n_changes += 1;
+        return;
+    }
     log(asObj(demux), vlc.VLC_MSG_DBG, @src(), "HLI read: %u buttons, %u..%u", .{ @as(c_uint, h.n_buttons), h.start_ptm, h.end_ptm });
     if (sys.n_pending == sys.pending.len) { // should not happen: take the oldest now
         promoteHli(demux, sys.pending[0]);
@@ -371,6 +388,11 @@ fn newHli(sys: *Sys, h: hli.Hli) void {
             if (t.last.len > 0) if (spuBlock(t.last, t.last_pts)) |b| hddvd_es_send(demux, t.es, b);
         };
     }
+}
+
+fn pushCmdChange(demux: *vlc.demux_t, c: hli.CmdChange) void {
+    const sys = sysOf(demux);
+    if (sys.hli) |*cur| hli.applyCmdChange(cur, &c);
 }
 
 /// The HLI's start is on screen: it becomes the current one (5.1.4.1.2).
@@ -417,6 +439,12 @@ fn tickHli(demux: *vlc.demux_t, all: bool) bool {
         sys.n_pending -= 1;
         promoteHli(demux, h);
     }
+    while (sys.n_changes > 0 and reached(demux, sys.changes[0].ptm, all)) {
+        const c = sys.changes[0];
+        std.mem.copyForwards(hli.CmdChange, sys.changes[0 .. sys.n_changes - 1], sys.changes[1..sys.n_changes]);
+        sys.n_changes -= 1;
+        if (sys.hli) |*cur| hli.applyCmdChange(cur, &c);
+    }
     const h = &(sys.hli orelse return false);
     if (!sys.selection_ended and h.select_end_ptm != no_end and reached(demux, h.select_end_ptm, all)) {
         sys.selection_ended = true;
@@ -441,6 +469,7 @@ fn tickHli(demux: *vlc.demux_t, all: bool) bool {
 fn clearHli(demux: *vlc.demux_t, linger: bool) void {
     const sys = sysOf(demux);
     sys.n_pending = 0;
+    sys.n_changes = 0;
     sys.hli_asm.reset();
     sys.selection_ended = false;
     if (sys.hli) |h| {
