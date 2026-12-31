@@ -57,6 +57,8 @@ pub const Vm = struct {
     preset: [64]u16 = @splat(0),
     preset_mask: u64 = 0,
     gprm_counter: [64]bool = @splat(false),
+    /// Active-time deadline for the next increment of each counter-mode GPRM.
+    gprm_counter_next: [64]i64 = @splat(0),
     sprm: [32]u16 = @splat(0),
     rng: std.Random.DefaultPrng,
     /// Random/shuffle PGC playback: presentations left after the current one, and the
@@ -99,6 +101,7 @@ pub const Vm = struct {
 
     fn resetGprms(vm: *Vm) void {
         for (&vm.gprm, 0..) |*g, n| g.* = if ((vm.preset_mask >> @intCast(n)) & 1 != 0) vm.preset[n] else 0;
+        vm.gprm_counter = @splat(false);
     }
 
     /// Debugging: GPRMn takes value v (instead of 0) now and on every later reset.
@@ -277,6 +280,7 @@ pub const Vm = struct {
             else => a,
         };
         vm.gprm[d] = @intCast(r);
+        if (vm.gprm_counter[d]) vm.gprm_counter_next[d] = vm.active_us + 1_000_000;
     }
 
     /// SetSystem (type 2): `op` b59..56, immediate flag b60, operand bits of the whole command `v`.
@@ -301,6 +305,7 @@ pub const Vm = struct {
                 const g = bits(v, 21, 6);
                 vm.gprm[g] = if (imm) @intCast(bits(v, 47, 16)) else vm.gprm[bits(v, 37, 6)];
                 vm.gprm_counter[g] = bit(v, 23);
+                if (vm.gprm_counter[g]) vm.gprm_counter_next[g] = vm.active_us + 1_000_000;
             },
             6 => { // SetHL_BTNN
                 if (imm) {
@@ -905,6 +910,13 @@ pub const Vm = struct {
         const elapsed = now_us - vm.last_tick_us;
         vm.last_tick_us = now_us;
         if (elapsed > 0 and vm.clockRunning()) vm.active_us += elapsed;
+        for (0..64) |i| {
+            if (!vm.gprm_counter[i]) continue;
+            while (vm.active_us >= vm.gprm_counter_next[i]) {
+                vm.gprm[i] +%= 1;
+                vm.gprm_counter_next[i] += 1_000_000;
+            }
+        }
         while (vm.sprm[9] > 0) {
             const deadline = vm.nv_deadline_us orelse break;
             if (vm.active_us < deadline) break;
@@ -1422,5 +1434,51 @@ test "navigation timer freezes while paused and outside TT_DOM" {
     try testing.expect(vm.menuCall(.title)); // VMGM: timer freezes
     vm.tick(200_000_000);
     try testing.expectEqual(1, vm.sprm[9]);
+}
+
+test "counter-mode GPRMs count in TT presentation, freeze elsewhere, and re-base" {
+    var d: TestDisc = undefined;
+    d.init();
+    var vm = Vm.init(&d.disc, 1);
+    vm.titlePlay(1);
+    // SetGPRMMD: GPRM0 = 5, mode = counter (1).
+    vm.setSystem(3, true, (@as(u64, 3) << 56) | (@as(u64, 1) << 60) | (@as(u64, 5) << 32) | (@as(u64, 1) << 23));
+    try testing.expect(vm.gprm_counter[0]);
+    try testing.expectEqual(5, vm.gprm[0]);
+    vm.tick(0);
+    vm.tick(500_000);
+    try testing.expectEqual(5, vm.gprm[0]);
+    vm.tick(1_100_000);
+    try testing.expectEqual(6, vm.gprm[0]);
+    vm.tick(2_100_000);
+    try testing.expectEqual(7, vm.gprm[0]);
+    vm.setPaused(true, 2_100_000);
+    vm.tick(50_000_000);
+    try testing.expectEqual(7, vm.gprm[0]);
+    vm.setPaused(false, 50_000_000);
+    vm.tick(51_100_000);
+    try testing.expectEqual(8, vm.gprm[0]);
+    // Moving into the menu domain freezes the counter too.
+    try testing.expect(vm.menuCall(.title));
+    vm.tick(100_000_000);
+    try testing.expectEqual(8, vm.gprm[0]);
+    // MOV into a counter GPRM re-bases from the new value.
+    vm.gprm_counter[1] = true;
+    vm.gprm_counter_next[1] = vm.active_us + 1_000_000;
+    vm.gprm[1] = 10;
+    vm.activateButton(&.{cmd("7100000100140000")}); // GPRM1 = 20 (Mov immediate)
+    vm.tick(100_000_000);
+    // Still in the menu: no count. Return to the title (resume cell 1).
+    vm.tick(101_100_000);
+    try testing.expect(vm.userResume());
+    vm.tick(101_200_000);
+    vm.tick(102_200_000); // 1 s more active TT time
+    try testing.expectEqual(21, vm.gprm[1]);
+    // Overflow wraps.
+    vm.gprm[2] = 0xffff;
+    vm.gprm_counter[2] = true;
+    vm.gprm_counter_next[2] = vm.active_us + 1_000_000;
+    vm.tick(103_200_000);
+    try testing.expectEqual(0, vm.gprm[2]);
 }
 
