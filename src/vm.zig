@@ -64,6 +64,14 @@ pub const Vm = struct {
     remaining_plays: u16 = 0,
     shuffle_used: [8]u64 = @splat(0),
     shuffle_count: u16 = 0,
+    /// Active TT_DOM presentation time (µs): advances during program presentation and PGC stills, but
+    /// not while paused or in zero-time/system phases. Counters and the navigation timer use it.
+    active_us: i64 = 0,
+    last_tick_us: i64 = 0,
+    have_tick: bool = false,
+    paused: bool = false,
+    /// Active-time deadline for the next decrement of SPRM9 (null when the timer is off).
+    nv_deadline_us: ?i64 = null,
 
     domain: Domain = .fp,
     /// VTS of VTSM_DOM / TT_DOM (1-based).
@@ -287,6 +295,7 @@ pub const Vm = struct {
             2 => { // SetNVTMR
                 vm.sprm[9] = if (imm) @intCast(bits(v, 47, 16)) else vm.gprm[bits(v, 37, 6)];
                 vm.sprm[10] = @intCast(bits(v, 30, 15));
+                vm.nv_deadline_us = if (vm.sprm[9] == 0) null else vm.active_us + 1_000_000;
             },
             3 => { // SetGPRMMD
                 const g = bits(v, 21, 6);
@@ -788,6 +797,7 @@ pub const Vm = struct {
         vm.sprm[4] = ttn;
         vm.sprm[5] = t.vts_ttn;
         vm.sprm[9] = 0; // navigation timer off
+        vm.nv_deadline_us = null;
         const v = vm.vts() orelse return vm.stop();
         if (t.vts_ttn > v.ptts.len or v.ptts[t.vts_ttn - 1].len == 0) return vm.stop();
         const list = v.ptts[t.vts_ttn - 1];
@@ -873,6 +883,47 @@ pub const Vm = struct {
             if (vm.run(p.resume_cmds)) |l| return vm.link(l);
         }
         vm.playCell(r.celln);
+    }
+
+    // ---- clock ------------------------------------------------------------------------------------------
+
+    fn clockRunning(vm: *const Vm) bool {
+        if (vm.paused or vm.domain != .tt) return false;
+        return switch (vm.phase) {
+            .play_cell, .cell_still, .pgc_still => true,
+            else => false,
+        };
+    }
+
+    /// Feeds elapsed time into the VM. Call every demux tick and on pause changes (`setPaused`).
+    pub fn tick(vm: *Vm, now_us: i64) void {
+        if (!vm.have_tick) {
+            vm.have_tick = true;
+            vm.last_tick_us = now_us;
+            return;
+        }
+        const elapsed = now_us - vm.last_tick_us;
+        vm.last_tick_us = now_us;
+        if (elapsed > 0 and vm.clockRunning()) vm.active_us += elapsed;
+        while (vm.sprm[9] > 0) {
+            const deadline = vm.nv_deadline_us orelse break;
+            if (vm.active_us < deadline) break;
+            vm.sprm[9] -= 1;
+            if (vm.sprm[9] == 0) {
+                vm.nv_deadline_us = null;
+                if (vm.domain == .tt and vm.sprm[10] != 0) vm.toPgc(vm.sprm[10]);
+                break;
+            }
+            vm.nv_deadline_us = deadline + 1_000_000;
+        }
+    }
+
+    /// VLC paused or resumed: account the time up to the pause and freeze the VM clock.
+    pub fn setPaused(vm: *Vm, paused: bool, now_us: i64) void {
+        vm.tick(now_us);
+        vm.paused = paused;
+        vm.last_tick_us = now_us;
+        vm.have_tick = true;
     }
 
     // ---- user operations --------------------------------------------------------------------------------
@@ -1331,5 +1382,45 @@ test "a random/shuffle PGC still follows the post-commands" {
     try testing.expectEqual(.{ Phase.pgc_still, 2 }, .{ vm.phase, vm.still });
     vm.stillDone();
     try testing.expectEqual(Phase.stopped, vm.phase);
+}
+
+test "navigation timer counts down in TT presentation and links to SPRM10's PGC" {
+    var d: TestDisc = undefined;
+    d.init();
+    var vm = Vm.init(&d.disc, 1);
+    vm.titlePlay(1);
+    // SetNVTMR: 2 seconds, then PGC 3 (the title's PGC 3 is valid in this domain).
+    vm.setSystem(2, true, (@as(u64, 2) << 56) | (@as(u64, 1) << 60) | (@as(u64, 2) << 32) | (@as(u64, 3) << 16));
+    try testing.expectEqual(.{ 2, 3 }, .{ vm.sprm[9], vm.sprm[10] });
+    vm.tick(1_000_000);
+    vm.tick(1_900_000);
+    try testing.expectEqual(2, vm.sprm[9]);
+    vm.tick(2_100_000); // one second
+    try testing.expectEqual(1, vm.sprm[9]);
+    vm.tick(3_100_000); // two seconds -> timer expired, link to PGC 3
+    try testing.expectEqual(0, vm.sprm[9]);
+    try testing.expectEqual(.{ 3, Phase.play_cell }, .{ vm.pgcn, vm.phase });
+}
+
+test "navigation timer freezes while paused and outside TT_DOM" {
+    var d: TestDisc = undefined;
+    d.init();
+    var vm = Vm.init(&d.disc, 1);
+    vm.titlePlay(1);
+    vm.setSystem(2, true, (@as(u64, 2) << 56) | (@as(u64, 1) << 60) | (@as(u64, 2) << 32) | (@as(u64, 3) << 16));
+    vm.tick(0);
+    vm.tick(500_000);
+    try testing.expectEqual(2, vm.sprm[9]);
+    vm.setPaused(true, 500_000);
+    vm.tick(100_500_000); // paused: does not count
+    try testing.expectEqual(2, vm.sprm[9]);
+    vm.setPaused(false, 100_500_000);
+    vm.tick(100_900_000);
+    try testing.expectEqual(2, vm.sprm[9]);
+    vm.tick(101_500_000); // 1 s of active TT time
+    try testing.expectEqual(1, vm.sprm[9]);
+    try testing.expect(vm.menuCall(.title)); // VMGM: timer freezes
+    vm.tick(200_000_000);
+    try testing.expectEqual(1, vm.sprm[9]);
 }
 

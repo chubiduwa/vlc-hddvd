@@ -540,6 +540,9 @@ fn demuxOne(demux_c: [*c]vlc.demux_t) callconv(.c) c_int {
     const sys = sysOf(demux);
     current_demux = demux;
     sys.menu_requested = false;
+    const gen = sys.vm.generation;
+    sys.vm.tick(hddvd_now_us());
+    if (sys.vm.generation != gen) syncCell(demux, .natural);
     if (tickHli(demux, false)) syncCell(demux, .user);
     pollMouse(demux);
     syncCell(demux, .natural);
@@ -936,10 +939,14 @@ fn setSeekpoint(demux: *vlc.demux_t, i: c_int) callconv(.c) c_int {
     return vlc.VLC_SUCCESS;
 }
 
-/// DEMUX_SET_PAUSE_STATE: Advanced Content may refuse a pause, to hand it to its applications first
-/// (Standard Content has nothing to do).
+/// DEMUX_SET_PAUSE_STATE: Advanced Content may refuse a pause, to hand it to its applications first.
+/// Standard Content freezes its VM clock (navigation timer and later counter GPRMs) while paused.
 fn setPause(demux: *vlc.demux_t, paused: bool) callconv(.c) c_int {
-    if (adv.owns(demux) and !adv.setPause(demux, paused)) return vlc.VLC_EGENERIC;
+    if (adv.owns(demux)) {
+        if (!adv.setPause(demux, paused)) return vlc.VLC_EGENERIC;
+        return vlc.VLC_SUCCESS;
+    }
+    sysOf(demux).vm.setPaused(paused, hddvd_now_us());
     return vlc.VLC_SUCCESS;
 }
 
