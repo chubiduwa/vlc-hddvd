@@ -32,6 +32,8 @@ EXPECT = {
     "standard": [
         "HD DVD: 2 titles, 1 title sets, first play yes",
         "cell: tt VTS 1 PGC 2 PG 3 cell 3",  # the feature's last chapter
+        "CHG_COLCON: 1 line groups, 2 change points",  # the 2-bit sub-picture
+        "CHG_COLCON2: 1 line groups, 1 change points",  # the 8-bit sub-picture
         "VM stopped",
     ],
     "advanced": [
@@ -351,8 +353,10 @@ def main():
     failed = []
     for k in kinds:
         log = os.path.join(logs, f"{k}.log")
+        # Select the synthetic CHG_COLCON sub-picture stream of the standard disc (VLC has no UI here).
+        extra = ("--sub-track=0",) if k == "standard" else ()
         code, text, crash = play(args.vlc, args.plugins, disc_mrl(os.path.join(args.discs, k)), args.timeout, log,
-                                 args.gdb)
+                                 args.gdb, extra)
         problems = []
         notes = []
         if code is None:

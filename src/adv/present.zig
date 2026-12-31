@@ -44,6 +44,8 @@ pub const SpuPeriod = struct {
     stream: u5,
     bitmap: *spu.Bitmap,
     own: spu.Lut,
+    /// CHG_COLCON(2) colour changes, if the period has one.
+    colcon: ?*spu.Colcon = null,
     /// Stream timestamps; `stop` 0: until the stream's next unit.
     start: i64,
     stop: i64,
@@ -137,7 +139,10 @@ pub const Presentation = struct {
         if (p.graphics) |f| f.unref();
         if (p.cursor.image) |im| im.unref();
         if (p.default_cursor) |im| im.unref();
-        for (p.periods.items) |q| q.bitmap.unref();
+        for (p.periods.items) |q| {
+            q.bitmap.unref();
+            if (q.colcon) |c| c.unref();
+        }
         p.periods.deinit(gpa);
         p.clock.unref();
         vlc.vlc_mutex_destroy(&p.lock);
@@ -336,14 +341,19 @@ pub const Presentation = struct {
         }
         for (new) |n| {
             if (p.periods.items.len == max_periods) {
-                p.periods.items[0].bitmap.unref();
-                _ = p.periods.orderedRemove(0);
+                const old = p.periods.orderedRemove(0);
+                old.bitmap.unref();
+                if (old.colcon) |c| c.unref();
             }
             var q = n;
             q.id = p.next_period;
             p.next_period +%= 1;
             q.bitmap.ref();
-            p.periods.append(gpa, q) catch q.bitmap.unref();
+            if (q.colcon) |c| c.ref();
+            p.periods.append(gpa, q) catch {
+                q.bitmap.unref();
+                if (q.colcon) |c| c.unref();
+            };
         }
         p.unlock();
         p.changed();
@@ -359,6 +369,7 @@ pub const Presentation = struct {
             const gone = if (stream) |s| q.stream == s else (q.stop != 0 and q.stop < before.?);
             if (gone) {
                 q.bitmap.unref();
+                if (q.colcon) |c| c.unref();
                 _ = p.periods.orderedRemove(i);
                 n += 1;
             } else i += 1;

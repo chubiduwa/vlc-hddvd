@@ -5,6 +5,8 @@
 
 OUT/standard is a Standard Content disc (HVDVD_TS with IFOs): First Play jumps to title 1, the intro, whose
 post command jumps to title 2, the feature, one cell and one chapter per chapter. Playback stops at its end.
+Its feature also carries two synthetic sub-picture units (2-bit CHG_COLCON and 8-bit CHG_COLCON2) in stream
+0x20, to exercise colour/contrast changes by line and pixel.
 
 OUT/advanced is an Advanced Content disc (ADV_OBJ with a playlist, HVDVD_TS with the VTI, time maps and EVOBs):
 the FirstPlayTitle plays the intro, then title 1, the feature, with a chapter list. An application draws a bar
@@ -351,9 +353,10 @@ def nv_pck(scr, lbn, evobu_ea, refs, s_ptm, e_ptm, evob_idn, c_idn, c_eltm):
     return pack_header(scr) + body
 
 
-def mux(gops, audio, cell_starts, evob_idn, base_lbn):
+def mux(gops, audio, cell_starts, evob_idn, base_lbn, spus=()):
     """Multiplexes an EVOB: per GOP an EVOBU (navigation pack, then video and audio packets by time).
-    `cell_starts` are the GOP numbers that start cells. Returns the EVOB's bytes and its EVOBUs."""
+    `cell_starts` are the GOP numbers that start cells. `spus` lists (pts, sub_stream_id, unit_bytes) of
+    sub-picture units. Returns the EVOB's bytes and its EVOBUs."""
     packs = []
     evobus = []
     scr = 0
@@ -397,9 +400,16 @@ def mux(gops, audio, cell_starts, evob_idn, base_lbn):
 
             apk = payload_packs(0xBD, bytes(adata), astarts, ac3_prefix)
 
-        # By time: video by decoding time, audio by presentation time; video first on a tie.
+        spu_order = []
+        for j, (pts, sub_id, unit) in enumerate(spus):
+            if not (s_ptm <= pts < e_ptm):
+                continue
+            spk = payload_packs(0xBD, unit, [(0, pts, None)], lambda units, pos, sub_id=sub_id: bytes([sub_id]))
+            spu_order += [(t, 2, j * 1000 + i, pkt) for i, (pkt, t, _) in enumerate(spk)]
+
+        # By time: video by decoding time, audio by presentation time, then sub-pictures; video first on a tie.
         order = sorted([(t, 0, i, pkt) for i, (pkt, t, _) in enumerate(vpk)]
-                       + [(t, 1, i, pkt) for i, (pkt, t, _) in enumerate(apk)])
+                       + [(t, 1, i, pkt) for i, (pkt, t, _) in enumerate(apk)] + spu_order)
         n_packs = 1 + len(order)
         lbn = base_lbn + len(packs)
         # The end of the first reference picture: its last pack, relative to the navigation pack.
@@ -434,7 +444,7 @@ class Title:
         return out
 
 
-def make_title(ffmpeg, font, work, name, segments, evob_idn=1, base_lbn=0, cache=None):
+def make_title(ffmpeg, font, work, name, segments, evob_idn=1, base_lbn=0, cache=None, spus=()):
     if cache is not None and name in cache:
         gops, audio = cache[name]
     else:
@@ -448,7 +458,8 @@ def make_title(ffmpeg, font, work, name, segments, evob_idn=1, base_lbn=0, cache
     for s in segments:
         cell_starts.append(g)
         g += s.gops
-    evob, evobus = mux(gops, audio, cell_starts, evob_idn, base_lbn)
+    spu_pts = [(START_PTM + frame * FRAME_90K, sub_id, unit) for frame, sub_id, unit in spus]
+    evob, evobus = mux(gops, audio, cell_starts, evob_idn, base_lbn, spu_pts)
     return Title(name, segments, evob, evobus)
 
 
@@ -477,6 +488,7 @@ def pgci(title, evob_idn, post=()):
     struct.pack_into(">HH", gi, 0, n, n)
     gi[4:8] = bcd_time(title.frames)
     struct.pack_into(">H", gi, 12, 0x8000)  # audio stream 0: decoding stream 0
+    struct.pack_into(">I", gi, 28, 0x40000000)  # sub-picture stream 0: HD available, decoding stream 0
     cmdt = b""
     if post:
         cmdt = struct.pack(">HHHHH", 0, len(post), 0, 0, 10 + 8 * len(post) - 1) + b"".join(post)
@@ -494,6 +506,70 @@ def pgci(title, evob_idn, post=()):
     posit = b"".join(struct.pack(">HH", evob_idn, i + 1) for i in range(n))
     struct.pack_into(">H", gi, 174, off)
     return bytes(gi) + cmdt + pgmap + cpbit + posit, cells
+
+
+def spu_area(sx, ex, sy, ey):
+    return struct.pack(">Q", (sx << 36) | (ex << 24) | (sy << 12) | ey)[2:]
+
+
+def line_ctl(start_line, changes, end_line):
+    return struct.pack(">I", (start_line << 16) | (changes << 12) | end_line)
+
+
+def test_spu_2bit():
+    """Long-header 2-bit SPU at (100,20)-(119,25) with CHG_COLCON: two line groups' pixel changes."""
+    dcsqt = 210
+    pxcd = (line_ctl(20, 2, 21)
+            + struct.pack(">HHH", 100, 0x0123, 0xf00f)
+            + struct.pack(">HHH", 110, 0x3210, 0x1234)
+            + struct.pack(">I", 0x0fffffff))
+    dcsq = bytearray(struct.pack(">HI", 0, dcsqt))  # STM 0, last DCSQ (points to itself)
+    dcsq += b"\x00"  # FSTA_DSP
+    dcsq += b"\x03" + struct.pack(">H", 0x3210)  # SET_COLOR
+    dcsq += b"\x04" + struct.pack(">H", 0xf00f)  # SET_CONTR
+    dcsq += b"\x05" + spu_area(100, 119, 20, 25)  # SET_DAREA
+    dcsq += b"\x86" + struct.pack(">II", 10, 16)  # SET_DSPXA2
+    dcsq += b"\x07" + struct.pack(">H", 2 + len(pxcd)) + pxcd  # CHG_COLCON
+    dcsq += b"\xff"
+    u = bytearray(dcsqt)  # header + zero PXD (each line: run to end of line, pixel 0)
+    u += dcsq
+    u += bytes(-len(u) % 2)
+    struct.pack_into(">I", u, 2, len(u))  # SPU_SZ
+    struct.pack_into(">I", u, 6, dcsqt)  # SP_DCSQT_SA
+    return bytes(u)
+
+
+def test_spu_8bit():
+    """Long-header 8-bit SPU at (100,40)-(119,45) with CHG_COLCON2."""
+    dcsqt = 2110
+    rec = bytearray(1026)
+    rec[0], rec[1] = 0, 105  # change starts at pixel 105
+    rec[2 + 0 * 3:2 + 0 * 3 + 3] = bytes([0xd0, 0xd8, 0xe0])  # pixel 0: Y, Cr, Cb
+    rec[770:1026] = b"\xff" * 256
+    rec[770] = 0x20  # contrast -> alpha 223
+    pxcd = line_ctl(40, 1, 41) + bytes(rec) + struct.pack(">I", 0x0fffffff)
+    color2 = bytearray(768)
+    color2[0:3] = bytes([0x40, 0x50, 0x60])  # background Y, Cr, Cb
+    contr2 = bytearray([0xff] * 256)
+    contr2[0] = 0x10
+    dcsq = bytearray(struct.pack(">HI", 0, dcsqt))  # STM 0, last DCSQ
+    dcsq += b"\x00"  # FSTA_DSP
+    dcsq += b"\x83" + bytes(color2)  # SET_COLOR2
+    dcsq += b"\x84" + bytes(contr2)  # SET_CONTR2
+    dcsq += b"\x85" + spu_area(100, 119, 40, 45)  # SET_DAREA2
+    dcsq += b"\x86" + struct.pack(">II", 10, 16)  # SET_DSPXA2
+    dcsq += b"\x87" + struct.pack(">H", 2 + len(pxcd)) + pxcd  # CHG_COLCON2
+    dcsq += b"\xff"
+    u = bytearray(dcsqt)
+    for i in range(3):
+        # Each line: Comp=1, PIX=0 (2-bit), LEXT=1, RUN=0 (to end of line) = 11 bits, padded to 2 bytes.
+        u[10 + 2 * i:12 + 2 * i] = b"\x88\x00"  # top field
+        u[16 + 2 * i:18 + 2 * i] = b"\x88\x00"  # bottom field
+    u += dcsq
+    u += bytes(-len(u) % 2)
+    struct.pack_into(">I", u, 2, len(u))
+    struct.pack_into(">I", u, 6, dcsqt)
+    return bytes(u)
 
 
 def write_standard(root, titles):
@@ -578,6 +654,8 @@ def write_standard(root, titles):
     struct.pack_into(">I", mat, 532, 0x2B08C000)  # MPEG-2, HD 60 Hz, 16:9, interlaced, 1920x1080
     struct.pack_into(">H", mat, 536, 1)
     mat[538:546] = bytes([0x1C, 0x04, 0xC4, 0x00]) + b"en" + bytes([0x00, 0x1F])  # DD+, 48 kHz, 2 ch, "en"
+    struct.pack_into(">H", mat, 602, 1)
+    mat[604:610] = bytes([0x21, 0x08, 0x65, 0x6E, 0x00, 0x00])  # 2-bit, PRE_HEAD 0, HD, "en"
     vtsi = bytes(mat) + b"".join(lb_pad(tb) for tb in tables)
     for ext in ("IFO", "BUP"):
         with open(os.path.join(d, f"HV001I01.{ext}"), "wb") as f:
@@ -841,7 +919,8 @@ def main():
         cache = {}
         if "standard" in kinds:
             intro = make_title(ffmpeg, font, work, "INTRO", intro_segs, 1, 0, cache)
-            feature = make_title(ffmpeg, font, work, "FEATURE", feature_segs, 2, len(intro.evob) // SECTOR, cache)
+            feature = make_title(ffmpeg, font, work, "FEATURE", feature_segs, 2, len(intro.evob) // SECTOR, cache,
+                                 spus=[(1, 0x20, test_spu_2bit()), (6, 0x20, test_spu_8bit())])
             write_standard(os.path.join(args.out, "standard"), [intro, feature])
         if "advanced" in kinds:
             intro = make_title(ffmpeg, font, work, "INTRO", intro_segs, 1, 0, cache)

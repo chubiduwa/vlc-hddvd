@@ -45,6 +45,8 @@ pub const State = struct {
     area: ?[4]u16 = null,
     /// Top and bottom field pixel data addresses (SET_DSPXA / SET_DSPXA2).
     pxa: ?[2]u32 = null,
+    /// The PXCD of the active CHG_COLCON(2) effect (a slice of the unit), or null for none.
+    colcon: ?[]const u8 = null,
 };
 
 pub const Event = struct {
@@ -118,9 +120,16 @@ pub fn parse(s: []const u8, out: *[max_events]Event) Error![]Event {
                     st.depth8 = true;
                     q += 256;
                 },
-                // CHG_COLCON(2): colour/contrast changes by area. Not supported (and forbidden while an HLI is
-                // in use); skipped using its size field.
-                0x07, 0x87 => q += @max(2, try be16(s, q)),
+                0x07, 0x87 => {
+                    const size: usize = try be16(s, q);
+                    if (size < 2) return error.BadSpu;
+                    const raw = try slice(s, q, size);
+                    if (c == 0x87) st.depth8 = true;
+                    // The size includes its own two bytes; the PXCD follows. It stays valid until the next
+                    // CHG_COLCON(2) in a later DCSQ (5.5.3.4).
+                    st.colcon = if (size > 2) raw[2..] else null;
+                    q += size;
+                },
                 else => return error.BadSpu,
             }
         }
@@ -227,6 +236,147 @@ pub const Bitmap = struct {
         if (bm.refs.fetchSub(1, .acq_rel) != 1) return;
         gpa.free(bm.px);
         gpa.destroy(bm);
+    }
+};
+
+/// A parsed PXCD of CHG_COLCON (2-bit) or CHG_COLCON2 (8-bit): line groups with up to eight pixel
+/// change points each (5.5.3.4.1, 5.5.4.4.1). Line numbers and start pixel numbers are video display
+/// coordinates, the same system as SET_DAREA.
+pub const Colcon = struct {
+    refs: std.atomic.Value(u32) = .init(1),
+    depth8: bool,
+    lines: []Line,
+    /// Change-point LUTs: `l2` for 2-bit SPUs (4 entries each), `l8` for 8-bit SPUs (256 entries each).
+    l2: [][4][4]u8 = &.{},
+    l8: [][256][4]u8 = &.{},
+
+    pub const Line = struct {
+        start_line: u16,
+        end_line: u16,
+        first: u32,
+        n: u8,
+        pixels: [8]u16,
+    };
+
+    pub fn parse(pxcd: []const u8, depth8: bool, palette: *const [16]u32) Error!*Colcon {
+        const step_size: usize = if (depth8) 1026 else 6;
+        // First pass: validate and count.
+        var pos: usize = 0;
+        var n_lines: usize = 0;
+        var n_steps: usize = 0;
+        while (true) {
+            if (pos + 4 > pxcd.len) return error.BadSpu;
+            const word = try be32(pxcd, pos);
+            pos += 4;
+            if (word & 0x0fffffff == 0x0fffffff) break;
+            const changes: usize = @intCast((word >> 12) & 0xf);
+            const start_line: u16 = @intCast((word >> 16) & 0xfff);
+            const end_line: u16 = @intCast(word & 0x7ff);
+            if (changes == 0 or changes > 8 or start_line > end_line) return error.BadSpu;
+            const need = changes * step_size;
+            if (pos + need > pxcd.len) return error.BadSpu;
+            pos += need;
+            n_lines += 1;
+            n_steps += changes;
+        }
+        const c = try gpa.create(Colcon);
+        errdefer gpa.destroy(c);
+        const lines = try gpa.alloc(Line, n_lines);
+        errdefer gpa.free(lines);
+        var l2: [][4][4]u8 = &.{};
+        var l8: [][256][4]u8 = &.{};
+        if (depth8) l8 = try gpa.alloc([256][4]u8, n_steps) else l2 = try gpa.alloc([4][4]u8, n_steps);
+        errdefer if (depth8) gpa.free(l8) else gpa.free(l2);
+
+        // Second pass: decode the LUTs.
+        pos = 0;
+        var si: usize = 0;
+        for (lines) |*ln| {
+            const word = try be32(pxcd, pos);
+            pos += 4;
+            const changes: usize = @intCast((word >> 12) & 0xf);
+            ln.* = .{
+                .start_line = @intCast((word >> 16) & 0xfff),
+                .end_line = @intCast(word & 0x7ff),
+                .first = @intCast(si),
+                .n = @intCast(changes),
+                .pixels = undefined,
+            };
+            for (0..changes) |k| {
+                const rec = try slice(pxcd, pos, step_size);
+                pos += step_size;
+                if (depth8) {
+                    ln.pixels[k] = (@as(u16, rec[0] & 7) << 8) | rec[1];
+                    const colors = rec[2..770];
+                    const contr = rec[770..1026];
+                    for (0..256) |i| l8[si][i] = .{
+                        colors[i * 3],
+                        colors[i * 3 + 2],
+                        colors[i * 3 + 1],
+                        hli.alpha8(contr[i]),
+                    };
+                } else {
+                    ln.pixels[k] = std.mem.readInt(u16, rec[0..2], .big) & 0x0fff;
+                    const colors = std.mem.readInt(u16, rec[2..4], .big);
+                    const contr = std.mem.readInt(u16, rec[4..6], .big);
+                    for (0..4) |px| {
+                        const shift: u4 = @intCast(px * 4);
+                        const yuv = palette[(colors >> shift) & 0xf];
+                        l2[si][px] = .{
+                            @truncate(yuv >> 16),
+                            @truncate(yuv),
+                            @truncate(yuv >> 8),
+                            hli.alpha2(@intCast((contr >> shift) & 0xf)),
+                        };
+                    }
+                }
+                si += 1;
+            }
+        }
+        c.* = .{ .depth8 = depth8, .lines = lines, .l2 = l2, .l8 = l8 };
+        return c;
+    }
+
+    pub fn ref(c: *Colcon) void {
+        _ = c.refs.fetchAdd(1, .monotonic);
+    }
+
+    pub fn unref(c: *Colcon) void {
+        if (c.refs.fetchSub(1, .acq_rel) != 1) return;
+        if (c.depth8) gpa.free(c.l8) else gpa.free(c.l2);
+        gpa.free(c.lines);
+        gpa.destroy(c);
+    }
+
+    pub fn count(c: *const Colcon) usize {
+        return c.l2.len + c.l8.len;
+    }
+
+    pub fn lineAt(c: *const Colcon, y: u16) ?*const Line {
+        var lo: usize = 0;
+        var hi: usize = c.lines.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            const ln = &c.lines[mid];
+            if (y < ln.start_line) {
+                hi = mid;
+            } else if (y > ln.end_line) {
+                lo = mid + 1;
+            } else return ln;
+        }
+        return null;
+    }
+
+    /// The colour/contrast of pixel value `v` at video coordinate (x, y) after CHG_COLCON(2), or null
+    /// when that position uses the SPU's own SET_COLOR/SET_CONTR colours.
+    pub fn colorAt(c: *const Colcon, x: u16, y: u16, v: u8) ?[4]u8 {
+        const ln = c.lineAt(y) orelse return null;
+        var idx: ?u32 = null;
+        for (0..ln.n) |i| {
+            if (x >= ln.pixels[i]) idx = ln.first + @as(u32, @intCast(i)) else break;
+        }
+        const at = idx orelse return null;
+        return if (c.depth8) c.l8[at][v] else c.l2[at][v & 3];
     }
 };
 
@@ -410,3 +560,156 @@ test "malformed units are rejected" {
     try testing.expectError(error.BadSpu, parse(&bad, &buf));
     try testing.expectError(error.BadSpu, Bitmap.decode(&u, .{ .on = true })); // no display area
 }
+fn testPal16() [16]u32 {
+    var p: [16]u32 = undefined;
+    for (&p, 0..) |*e, i| e.* = @intCast((i << 16) | ((0x80 + i) << 8) | (0x40 + i));
+    return p;
+}
+
+fn testLineCtl(start_line: u16, changes: u8, end_line: u16) u32 {
+    return (@as(u32, start_line) << 16) | (@as(u32, changes) << 12) | end_line;
+}
+
+fn testPxCtl2(buf: *[6]u8, pixel: u16, colors: u16, contr: u16) void {
+    std.mem.writeInt(u16, buf[0..2], pixel & 0x0fff, .big);
+    std.mem.writeInt(u16, buf[2..4], colors, .big);
+    std.mem.writeInt(u16, buf[4..6], contr, .big);
+}
+
+test "CHG_COLCON 2-bit: line groups and pixel change points" {
+    const pal = testPal16();
+    var pxcd: [4 + 6 + 6 + 4]u8 = undefined;
+    std.mem.writeInt(u32, pxcd[0..4], testLineCtl(20, 2, 21), .big);
+    testPxCtl2(pxcd[4..10], 10, 0x0123, 0xf00f);
+    testPxCtl2(pxcd[10..16], 14, 0x3210, 0x1234);
+    std.mem.writeInt(u32, pxcd[16..20], 0x0fffffff, .big);
+    const c = try Colcon.parse(&pxcd, false, &pal);
+    defer c.unref();
+    try testing.expectEqual(1, c.lines.len);
+    try testing.expectEqual(2, c.count());
+    const ln = c.lines[0];
+    try testing.expectEqual(.{ 20, 21, 2 }, .{ ln.start_line, ln.end_line, ln.n });
+    try testing.expectEqual(.{ 10, 14 }, .{ ln.pixels[0], ln.pixels[1] });
+    // Before the first change, and outside the line range: own colours.
+    try testing.expectEqual(null, c.colorAt(9, 20, 0));
+    try testing.expectEqual(null, c.colorAt(10, 19, 0));
+    try testing.expectEqual(null, c.colorAt(10, 22, 0));
+    // First change at x = 10: colours 0x0123 (e2=0, e1=1, pattern=2, bg=3), contrasts 0xf00f.
+    // Palette entry i = Y i, Cr 0x80+i, Cb 0x40+i; the LUT stores Y, Cb, Cr, A.
+    try testing.expectEqual([4]u8{ 3, 0x43, 0x83, 255 }, c.colorAt(10, 20, 0).?); // bg 3, contrast 15
+    try testing.expectEqual([4]u8{ 2, 0x42, 0x82, 0 }, c.colorAt(10, 20, 1).?); // pattern 2, contrast 0
+    try testing.expectEqual([4]u8{ 1, 0x41, 0x81, 0 }, c.colorAt(13, 20, 2).?); // e1 1, contrast 0
+    try testing.expectEqual([4]u8{ 0, 0x40, 0x80, 255 }, c.colorAt(13, 20, 3).?); // e2 0, contrast 15
+    // Second change at x = 14: colours 0x3210, contrasts 0x1234.
+    try testing.expectEqual([4]u8{ 0, 0x40, 0x80, 80 }, c.colorAt(14, 20, 0).?); // bg 0, contrast 4 -> 5/16
+    try testing.expectEqual([4]u8{ 1, 0x41, 0x81, 64 }, c.colorAt(100, 21, 1).?); // pattern 1, contrast 3 -> 4/16
+    try testing.expectEqual([4]u8{ 2, 0x42, 0x82, 48 }, c.colorAt(14, 21, 2).?); // e1 2, contrast 2 -> 3/16
+    try testing.expectEqual([4]u8{ 3, 0x43, 0x83, 32 }, c.colorAt(14, 21, 3).?); // e2 3, contrast 1 -> 2/16
+}
+
+test "CHG_COLCON2 8-bit: a full colour and contrast LUT per change point" {
+    const pal = testPal16();
+    var pxcd: [4 + 1026 + 4]u8 = @splat(0);
+    std.mem.writeInt(u32, pxcd[0..4], testLineCtl(100, 1, 101), .big);
+    const rec = pxcd[4..1030];
+    rec[0] = 1; // pixel 0x0123 = 291
+    rec[1] = 0x23;
+    for (0..256) |i| rec[770 + i] = 0xff; // transparent
+    rec[2 + 5 * 3 ..][0..3].* = .{ 0x50, 0x60, 0x70 }; // pixel 5: Y, Cr, Cb
+    rec[770 + 5] = 0x10; // contrast 16 -> alpha 239
+    std.mem.writeInt(u32, pxcd[1030..1034], 0x0fffffff, .big);
+    const c = try Colcon.parse(&pxcd, true, &pal);
+    defer c.unref();
+    try testing.expectEqual(1, c.count());
+    try testing.expectEqual(null, c.colorAt(290, 100, 5));
+    try testing.expectEqual([4]u8{ 0x50, 0x70, 0x60, 0xef }, c.colorAt(291, 100, 5).?);
+    try testing.expectEqual([4]u8{ 0x50, 0x70, 0x60, 0xef }, c.colorAt(291, 101, 5).?);
+    try testing.expectEqual(null, c.colorAt(291, 102, 5));
+    try testing.expectEqual([4]u8{ 0, 0, 0, 0 }, c.colorAt(291, 100, 6).?); // contrast 0xff: transparent
+}
+
+test "CHG_COLCON malformed PXCD is rejected" {
+    const pal = testPal16();
+    var no_term: [4 + 6]u8 = undefined;
+    std.mem.writeInt(u32, no_term[0..4], testLineCtl(2, 1, 3), .big);
+    testPxCtl2(no_term[4..10], 0, 0x3210, 0);
+    try testing.expectError(error.BadSpu, Colcon.parse(&no_term, false, &pal));
+    try testing.expectError(error.BadSpu, Colcon.parse(&.{ 0, 0, 0, 0 }, false, &pal));
+}
+
+/// A long-header SPU with three DCSQs: CHG_COLCON at #0, no CHG at #1 (so it persists), and a termination-only
+/// CHG_COLCON at #2 (so the effect ends). The picture is the same 4x2 as testLongUnit.
+fn testColconUnit() [128]u8 {
+    var u: [128]u8 = @splat(0);
+    std.mem.writeInt(u32, u[2..6], 128, .big); // SPU_SZ
+    std.mem.writeInt(u32, u[6..10], 20, .big); // SP_DCSQT_SA
+    u[10..14].* = .{ 0x96, 0x70, 0x00, 0x00 };
+    // DCSQ 0 at 20: starts the display, sets the base colours, applies CHG_COLCON, next at 68.
+    std.mem.writeInt(u16, u[20..22], 0, .big);
+    std.mem.writeInt(u32, u[22..26], 68, .big);
+    var q: usize = 26;
+    u[q] = 0x00; // FSTA_DSP
+    q += 1;
+    u[q..][0..3].* = .{ 0x03, 0x32, 0x10 };
+    q += 3;
+    u[q..][0..3].* = .{ 0x04, 0xff, 0x00 };
+    q += 3;
+    u[q] = 0x05;
+    q += 1;
+    u[q..][0..6].* = testArea(10, 13, 20, 21);
+    q += 6;
+    u[q] = 0x86;
+    q += 1;
+    std.mem.writeInt(u32, u[q..][0..4], 10, .big);
+    std.mem.writeInt(u32, u[q + 4 ..][0..4], 12, .big);
+    q += 8;
+    u[q] = 0x07;
+    q += 1;
+    std.mem.writeInt(u16, u[q..][0..2], 16, .big); // size: 2 + 4 + 6 + 4
+    q += 2;
+    std.mem.writeInt(u32, u[q..][0..4], testLineCtl(20, 1, 20), .big);
+    q += 4;
+    testPxCtl2(u[q..][0..6], 10, 0x3210, 0xf000);
+    q += 6;
+    std.mem.writeInt(u32, u[q..][0..4], 0x0fffffff, .big);
+    q += 4;
+    u[q] = 0xff;
+    q += 1;
+    if (q > 68) unreachable;
+    // DCSQ 1 at 68: STA_DSP only, next at 76. The CHG_COLCON effect must persist.
+    std.mem.writeInt(u16, u[68..70], 10, .big);
+    std.mem.writeInt(u32, u[70..74], 76, .big);
+    u[74] = 0x01;
+    u[75] = 0xff;
+    // DCSQ 2 at 76: a CHG_COLCON whose PXCD is only the termination code, then STP_DSP.
+    std.mem.writeInt(u16, u[76..78], 20, .big);
+    std.mem.writeInt(u32, u[78..82], 76, .big);
+    u[82] = 0x07;
+    std.mem.writeInt(u16, u[83..85], 6, .big);
+    std.mem.writeInt(u32, u[85..89], 0x0fffffff, .big);
+    u[89] = 0x02;
+    u[90] = 0xff;
+    return u;
+}
+
+test "CHG_COLCON persists across DCSQs and ends with a termination-only PXCD" {
+    const u = testColconUnit();
+    var buf: [max_events]Event = undefined;
+    const evs = try parse(&u, &buf);
+    try testing.expectEqual(3, evs.len);
+    try testing.expect(evs[0].st.colcon != null);
+    const first = evs[0].st.colcon.?;
+    try testing.expectEqualSlices(u8, first, evs[1].st.colcon.?);
+    const palette = testPal16();
+    const c0 = try Colcon.parse(first, false, &palette);
+    defer c0.unref();
+    try testing.expectEqual(1, c0.count());
+    try testing.expectEqual([4]u8{ 0, 0x40, 0x80, 0 }, c0.colorAt(10, 20, 0).?); // background contrast 0 → transparent
+    try testing.expectEqual([4]u8{ 3, 0x43, 0x83, 255 }, c0.colorAt(10, 20, 3).?); // emphasis-2 contrast 15
+    // The termination-only PXCD ends the effect: no line changes remain.
+    const c2 = try Colcon.parse(evs[2].st.colcon.?, false, &palette);
+    defer c2.unref();
+    try testing.expectEqual(0, c2.count());
+    try testing.expectEqual(null, c2.colorAt(10, 20, 0));
+}
+

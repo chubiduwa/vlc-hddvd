@@ -129,6 +129,8 @@ const Pic = struct {
     stream: u5,
     depth8: bool,
     own: spu.Lut,
+    /// CHG_COLCON(2) colour changes, if this display period has one.
+    colcon: ?*spu.Colcon = null,
     /// Shared.gen this was last drawn for.
     gen: u32 = 0,
 };
@@ -218,12 +220,35 @@ fn decodeUnit(dec: *vlc.decoder_t, unit: []const u8, pts: i64, palette: *const [
     var n_periods: usize = 0;
     defer if (ds.pres) |p| {
         p.addPeriods(ds.stream, periods[0..n_periods]);
-        for (periods[0..n_periods]) |q| q.bitmap.unref();
+        for (periods[0..n_periods]) |q| {
+            q.bitmap.unref();
+            if (q.colcon) |c| c.unref();
+        }
     };
+    var colcon: ?*spu.Colcon = null;
+    var colcon_raw: ?[]const u8 = null;
+    defer if (colcon) |c| c.unref();
 
     for (events, 0..) |ev, i| {
         if (!ev.st.on) continue;
         const st = ev.st;
+        // CHG_COLCON(2): a new PXCD is parsed once and shared by the periods that follow it.
+        if (st.colcon) |raw| {
+            if (colcon_raw == null or colcon_raw.?.ptr != raw.ptr or colcon_raw.?.len != raw.len) {
+                if (colcon) |c| c.unref();
+                colcon = null;
+                colcon_raw = null;
+                colcon = try spu.Colcon.parse(raw, st.depth8, palette);
+                colcon_raw = raw;
+                log(@ptrCast(dec), vlc.VLC_MSG_DBG, @src(), "CHG_COLCON%s: %u line groups, %u change points", .{
+                    @as([*:0]const u8, if (st.depth8) "2" else ""), colcon.?.lines.len, colcon.?.count(),
+                });
+            }
+        } else if (colcon != null) {
+            colcon.?.unref();
+            colcon = null;
+            colcon_raw = null;
+        }
         const same = bitmap != null and std.meta.eql(st.area, bitmap_key.area) and
             std.meta.eql(st.pxa, bitmap_key.pxa) and st.depth8 == bitmap_key.depth8;
         if (!same) {
@@ -237,12 +262,14 @@ fn decodeUnit(dec: *vlc.decoder_t, unit: []const u8, pts: i64, palette: *const [
 
         if (ds.pres != null) {
             bm.ref();
-            periods[n_periods] = .{ .stream = ds.stream, .bitmap = bm, .own = spu.ownColors(st, palette), .start = pts + ev.delay_us, .stop = stop };
+            if (colcon) |c| c.ref();
+            periods[n_periods] = .{ .stream = ds.stream, .bitmap = bm, .own = spu.ownColors(st, palette), .colcon = colcon, .start = pts + ev.delay_us, .stop = stop };
             n_periods += 1;
             continue;
         }
         const pic = try gpa.create(Pic);
-        pic.* = .{ .shared = ds.shared, .bitmap = bm, .stream = ds.stream, .depth8 = st.depth8, .own = spu.ownColors(st, palette) };
+        if (colcon) |c| c.ref();
+        pic.* = .{ .shared = ds.shared, .bitmap = bm, .stream = ds.stream, .depth8 = st.depth8, .own = spu.ownColors(st, palette), .colcon = colcon };
         const sub = hddvd_spu_new(dec, pic) orelse {
             gpa.destroy(pic);
             continue; // no video output
@@ -281,15 +308,15 @@ fn update(sys: *anyopaque, sub: *vlc.subpicture_t) callconv(.c) void {
 
     const bm = pic.bitmap;
     const region = hddvd_region_new_yuva(bm.w, bm.h) orelse return;
-    paint(region, bm, &pic.own, if (hl) |*h| h else null, pic.depth8);
+    paint(region, bm, &pic.own, pic.colcon, if (hl) |*h| h else null, pic.depth8);
     region.*.i_x = bm.x;
     region.*.i_y = bm.y;
     sub.p_region = region;
 }
 
 /// Draws `bm` into a YUVA region of its size: inside the highlight's button rectangle in the highlight's
-/// colours, elsewhere in `own`.
-pub fn paint(region: *vlc.subpicture_region_t, bm: *const spu.Bitmap, own: *const spu.Lut, hl: ?*const hli.Highlight, depth8: bool) void {
+/// colours, otherwise with CHG_COLCON(2)'s per-line changes when `colcon` is set, and `own` elsewhere.
+pub fn paint(region: *vlc.subpicture_region_t, bm: *const spu.Bitmap, own: *const spu.Lut, colcon: ?*const spu.Colcon, hl: ?*const hli.Highlight, depth8: bool) void {
     const planes = &region.p_picture.*.p;
     const yp = planes[0].p_pixels;
     const up = planes[1].p_pixels;
@@ -298,13 +325,23 @@ pub fn paint(region: *vlc.subpicture_region_t, bm: *const spu.Bitmap, own: *cons
     const pitch: [4]usize = .{ @intCast(planes[0].i_pitch), @intCast(planes[1].i_pitch), @intCast(planes[2].i_pitch), @intCast(planes[3].i_pitch) };
 
     for (0..bm.h) |y| {
-        const ay = bm.y + y;
+        const ay: u16 = bm.y + @as(u16, @intCast(y));
         const row_hl = if (hl) |h| ay >= h.sy and ay <= h.ey else false;
+        const line = if (colcon) |cc| cc.lineAt(ay) else null;
+        var step: ?u32 = null;
+        var next_step: usize = 0;
         for (0..bm.w) |x| {
             const v = bm.px[y * bm.w + x];
-            const ax = bm.x + x;
+            const ax: u16 = bm.x + @as(u16, @intCast(x));
+            if (line) |ln| {
+                while (next_step < ln.n and ax >= ln.pixels[next_step]) : (next_step += 1) {
+                    step = ln.first + @as(u32, @intCast(next_step));
+                }
+            }
             const c = if (row_hl and ax >= hl.?.sx and ax <= hl.?.ex)
                 (if (depth8) hl.?.lut8[v] else hl.?.lut2[v & 3])
+            else if (step) |si|
+                (if (colcon.?.depth8) colcon.?.l8[si][v] else colcon.?.l2[si][v & 3])
             else
                 own[v];
             yp[y * pitch[0] + x] = c[0];
@@ -318,6 +355,7 @@ pub fn paint(region: *vlc.subpicture_region_t, bm: *const spu.Bitmap, own: *cons
 fn destroy(sys: *anyopaque) callconv(.c) void {
     const pic: *Pic = @ptrCast(@alignCast(sys));
     pic.bitmap.unref();
+    if (pic.colcon) |c| c.unref();
     pic.shared.unref();
     gpa.destroy(pic);
 }

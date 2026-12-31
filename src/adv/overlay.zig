@@ -187,6 +187,7 @@ fn visiblePeriods(pres: *present.Presentation, ts: i64, out: ?*std.ArrayList(pre
         if (out) |list| {
             list.append(gpa, q) catch continue;
             q.bitmap.ref();
+            if (q.colcon) |c| c.ref();
         }
     }
     return h.final();
@@ -279,14 +280,17 @@ fn subSquareSize(f: *const vlc.video_format_t, aspect: ?[2]u32) [2]u32 {
 fn subPictures(pres: *present.Presentation, ts: i64, clears: []const planes.ClearRect, tail: **?*vlc.subpicture_region_t) void {
     var list: std.ArrayList(present.SpuPeriod) = .empty;
     defer {
-        for (list.items) |q| q.bitmap.unref();
+        for (list.items) |q| {
+            q.bitmap.unref();
+            if (q.colcon) |c| c.unref();
+        }
         list.deinit(gpa);
     }
     _ = visiblePeriods(pres, ts, &list);
     for (list.items) |q| {
         const bm = q.bitmap;
         const region = hddvd_region_new_yuva(bm.w, bm.h) orelse continue;
-        spudec.paint(region, bm, &q.own, null, false);
+        spudec.paint(region, bm, &q.own, q.colcon, null, false);
         const a = &region.*.p_picture.*.p[3];
         const pitch: usize = @intCast(a.i_pitch);
         planes.punchPlane(a.p_pixels[0 .. pitch * bm.h], pitch, .{ .x = bm.x, .y = bm.y, .w = bm.w, .h = bm.h }, clears, false);
